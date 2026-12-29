@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="VelaTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101925</item>
+        <item name="android:colorAccent">#9ad5ff</item>
+        <item name="android:statusBarColor">#101925</item>
+        <item name="android:navigationBarColor">#101925</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

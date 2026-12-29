@@ -9,6 +9,7 @@ export const themes = {
   north: {
     title: 'Север',
     copy: 'Сияние, часы и вкладки сверху.',
+    phoneCopy: 'Северное сияние и крупные часы.',
     icon: 'Mountain',
     layout: 'top',
     start: 'clock',
@@ -16,6 +17,7 @@ export const themes = {
   dawn: {
     title: 'Рассвет',
     copy: 'Светлые вкладки и знак Vela.',
+    phoneCopy: 'Светлый фон и знак Vela.',
     icon: 'Sun',
     layout: 'top',
     start: 'brand',
@@ -23,6 +25,7 @@ export const themes = {
   orbit: {
     title: 'Орбита',
     copy: 'Лента значков и наборы вкладок.',
+    phoneCopy: 'Тёмный фон и наборы вкладок.',
     icon: 'Orbit',
     layout: 'mini',
     start: 'sets',

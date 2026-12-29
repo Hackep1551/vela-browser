@@ -1,0 +1,182 @@
+// The native WebViews receive only the commands collected by this shell fixture.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const browser = await chromium.launch({ channel: 'chrome' });
+const url = pathToFileURL(path.resolve('browser/ui/vela.html')).href;
+const page = await browser.newPage({
+  viewport: { width: 360, height: 736 },
+  hasTouch: true,
+  locale: 'ru-RU',
+  reducedMotion: 'reduce',
+});
+const errors = [];
+page.setDefaultTimeout(4000);
+page.on('pageerror', (e) => errors.push(e.message));
+page.on('request', (r) => {
+  if (/^https?:/.test(r.url())) errors.push('Remote navigation in shell');
+});
+await page.addInitScript(() => {
+  window.commands = [];
+  window.ipc = {
+    postMessage(raw) {
+      const packet = JSON.parse(raw);
+      commands.push(packet);
+      const send = (msg) => queueMicrotask(() => window.__vela(msg));
+      if (packet.cmd === 'ready') {
+        send({
+          kind: 'ready',
+          testing: true,
+          version: '0.6.0',
+          android: true,
+          privateSupported: location.hash !== '#old',
+        });
+        send({ kind: 'aiStatus', connection: null, canRemember: true, remembered: false });
+      }
+      if (packet.cmd === 'wallet')
+        send({ kind: 'wallet', call: packet.call, data: { exists: false, unlocked: false } });
+      if (packet.cmd === 'open') {
+        send({
+          kind: 'state',
+          id: packet.id,
+          title: 'Fixture',
+          url: packet.url,
+          loading: false,
+          finished: true,
+        });
+      }
+    },
+  };
+});
+const q = (sel) => page.locator(sel);
+const tap = (cmd) =>
+  q('[data-do="' + cmd + '"]:visible')
+    .first()
+    .tap();
+const inMenu = (cmd) => q('#drawer [data-do="' + cmd + '"]').tap();
+const count = () => q('#phone-bar [data-do=tabs] span').innerText();
+const back = () => page.evaluate(() => window.__velaBack());
+const last = (cmd) => page.evaluate((name) => commands.findLast((e) => e.cmd === name), cmd);
+const waitToolbar = () => q('.toolbar [data-do=reload]').waitFor();
+async function checkFit(label) {
+  const result = await page.evaluate(() => {
+    const bad = [];
+    for (const node of document.querySelectorAll(
+      '.toolbar button, #urlbar, #phone-bar button,.theme-pick,#query'
+    )) {
+      const r = node.getBoundingClientRect();
+      if (!r.width) continue;
+      if (r.x < -1 || r.right > innerWidth + 1 || r.width < 30 || r.height < 30)
+        bad.push([node.dataset.do || node.id, r.x, r.width, r.height]);
+    }
+    const area = document.getElementById('web').getBoundingClientRect();
+    const bar = document.querySelector('.toolbar').getBoundingClientRect(),
+      nav = document.getElementById('phone-bar').getBoundingClientRect();
+    if (area.top < bar.bottom - 1 || area.bottom > nav.top + 1 || area.height < 90)
+      bad.push(['web', area.top, area.bottom, bar.bottom, nav.top]);
+    return bad;
+  });
+  assert.deepEqual(result, [], label);
+}
+try {
+  for (const [theme, width, height] of [
+    ['north', 320, 600],
+    ['dawn', 390, 808],
+    ['orbit', 384, 784],
+    ['orbit', 412, 884],
+    ['north', 800, 372],
+    ['dawn', 820, 1100],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('about:blank');
+    await page.goto(url + '#' + theme);
+    await q('#phone-bar').waitFor();
+    assert.equal(await q('body').getAttribute('data-theme'), theme);
+    assert.equal(await count(), '1');
+    assert.equal(await q('.tablist:visible').count(), 0);
+    await checkFit('home ' + width);
+    if (theme === 'orbit') {
+      const gap = await page.evaluate(
+        () =>
+          document.querySelector('.theme-pick').getBoundingClientRect().top -
+          document.querySelector('.sets').getBoundingClientRect().bottom
+      );
+      assert.ok(gap >= 8, 'Theme picker covers tab groups at ' + width);
+      await tap('menu');
+      await inMenu('appearance');
+      assert.equal(await q('#drawer [data-do^="layout:"]').count(), 0);
+      await q('#drawer .design-foot [data-do=dismiss]').tap();
+      await q('#drawer').waitFor({ state: 'hidden' });
+    }
+    await q('#urlbar').fill('example.org');
+    await q('#urlbar').press('Enter');
+    await waitToolbar();
+    assert.equal((await last('open')).url, 'https://example.org/');
+    await checkFit('page ' + width);
+    await tap('reload');
+    assert.equal((await last('navigate')).action, 'reload');
+    await tap('menu');
+    assert.equal(await back(), true);
+    await q('#drawer').waitFor({ state: 'hidden' });
+    assert.equal(await q('#urlbar').inputValue(), 'https://example.org/');
+    await page.evaluate(() => window.__vela({ kind: 'external', url: 'https://example.net/second' }));
+    await page.waitForFunction(
+      () => document.querySelector('#phone-bar [data-do=tabs] span').innerText === '2'
+    );
+    assert.equal((await last('open')).url, 'https://example.net/second');
+    await page.evaluate(() => window.__vela({ kind: 'external', url: 'javascript:alert(1)' }));
+    assert.equal(await count(), '2');
+    await tap('tabs');
+    assert.equal(await q('#drawer .listing').count(), 2);
+    await q('#drawer [data-do^="tab:"]').first().tap();
+    await q('#drawer').waitFor({ state: 'hidden' });
+    assert.equal(await q('#urlbar').inputValue(), 'https://example.org/');
+    await tap('assistant');
+    await q('#ai-config').waitFor();
+    await page.waitForFunction(() => {
+      const a = document.querySelector('#assistant').getBoundingClientRect(),
+        web = document.getElementById('web').getBoundingClientRect();
+      return innerWidth >= 700 ? web.right <= a.left + 1 : web.bottom <= a.top + 1;
+    });
+    assert.equal(await back(), true);
+    await q('#assistant').waitFor({ state: 'hidden' });
+    await tap('menu');
+    await inMenu('private');
+    await q('body.incognito').waitFor();
+    await q('#urlbar').fill('https://example.com/test');
+    await q('#urlbar').press('Enter');
+    await waitToolbar();
+    assert.equal((await last('open')).private, true);
+    assert.equal(await q('.ai-tool').count(), 0);
+    await checkFit('private ' + width);
+    assert.equal(await back(), true);
+    assert.equal(await back(), true);
+    await q('body:not(.incognito)').waitFor();
+    assert.equal(await count(), '2');
+  }
+  await page.goto('about:blank');
+  await page.goto(url + '#old');
+  await tap('menu');
+  await inMenu('private');
+  assert.match(await q('#snack').innerText(), /WebView/);
+  assert.equal(await count(), '1');
+  assert.equal(await q('body.incognito').count(), 0);
+  await page.keyboard.press('Escape');
+  await q('#drawer').waitFor({ state: 'hidden' });
+  await tap('menu');
+  await inMenu('settings');
+  await inMenu('importData');
+  assert.equal(await q('#wallet [data-wallet=profiles]').count(), 0);
+  assert.equal(await q('#wallet [data-wallet=file]').count(), 1);
+  assert.equal(await q('#wallet [data-wallet=csv]').count(), 1);
+  assert.equal(await back(), true);
+  await q('#wallet').waitFor({ state: 'hidden' });
+  assert.deepEqual(errors, []);
+  console.log(
+    'Android shell · touch, navigation, external links, private tabs, import and AI on six sizes OK'
+  );
+} finally {
+  await browser.close();
+}

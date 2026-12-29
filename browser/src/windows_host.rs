@@ -120,13 +120,7 @@ pub fn shortcuts(view: &WebView, key: u64, tx: &Tx) -> Result<()> {
     Ok(())
 }
 
-pub fn attach(
-    view: &WebView,
-    key: u64,
-    tx: &Tx,
-    private: bool,
-    save: bool,
-) -> crate::engine::Result<()> {
+pub fn attach(view: &WebView, key: u64, tx: &Tx, private: bool) -> crate::engine::Result<()> {
     let core = view.webview();
     let controller = view.controller();
     unsafe {
@@ -144,7 +138,9 @@ pub fn attach(
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsStatusBarEnabled(true)?;
         if let Ok(v) = settings.cast::<ICoreWebView2Settings4>() {
-            v.SetIsPasswordAutosaveEnabled(!private && save)?;
+            // Vela handles explicit consent for new logins. Do not create a
+            // second copy in WebView2 or show two simultaneous prompts.
+            v.SetIsPasswordAutosaveEnabled(false)?;
         }
         let mut tok = 0;
         shortcuts(view, key, tx)?;

@@ -83,7 +83,7 @@ impl Engines {
         tx: &Tx,
         key: u64,
         private: bool,
-        passwords: bool,
+        testing: bool,
     ) -> Result<WebView> {
         let nav = tx.clone();
         let loads = tx.clone();
@@ -142,11 +142,15 @@ impl Engines {
                     .unwrap_or_else(|| "Файл".into());
                 send(&downloads, Message::Page(key, Signal::Download(name, ok)));
             });
+        let builder = if private {
+            builder
+        } else {
+            builder.with_initialization_script_for_main_only(crate::forms::watch(testing), true)
+        };
         // No web message handler or application protocol on untrusted pages.
         #[cfg(not(windows))]
         let builder = {
             let pop = tx.clone();
-            let _ = passwords;
             builder.with_new_window_req_handler(move |url, _| {
                 if let Some(url) = web_url(&url) {
                     send(&pop, Message::Page(key, Signal::Popup(url, false)));
@@ -169,7 +173,7 @@ impl Engines {
             if self.env.is_none() {
                 self.env = Some(view.environment())
             }
-            windows_host::attach(&view, key, tx, private, passwords)?;
+            windows_host::attach(&view, key, tx, private)?;
         }
         #[cfg(target_os = "linux")]
         crate::linux_host::attach(&view, key, tx);

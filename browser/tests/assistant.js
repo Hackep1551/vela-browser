@@ -91,7 +91,7 @@ async function assistantCheck({
         'local tools fixture'
       );
       click('assistant');
-      tap('tools');
+      if (a('tools').getAttribute('aria-pressed') !== 'true') tap('tools');
       $('#ai-question').value =
         'Use the click tool once. The user has selected the button «Показать маршрут» in the attached page. Its numeric target is 1. After clicking, reply briefly.';
       tap('attach');
@@ -145,6 +145,8 @@ async function assistantCheck({
     await wait(() => !$('#ai-model').value, 'external test teardown');
     return;
   }
+  assert(a('tools').getAttribute('aria-pressed') === 'true', 'tools enabled by default');
+  tap('tools');
   question('TEST_CHAT');
   await response('Привет, Vela!');
   assert(
@@ -156,7 +158,7 @@ async function assistantCheck({
   question('TEST_SLOW');
   tap('send');
   assert(finished(), 'stop chat');
-  send('AI local SSE, escaped text, tool opt-in, cancellation ok');
+  send('AI local SSE, escaped text, tools default and manual opt-out, cancellation ok');
   tap('new');
   await checked('sensitive');
   tap('attach');

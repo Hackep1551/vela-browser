@@ -1,0 +1,100 @@
+plugins {
+    id 'com.android.application' version '9.0.1'
+}
+
+def metadata = new groovy.json.JsonSlurper().parse(file('../package.json'))
+def versionParts = metadata.version.tokenize('.').collect { it as int }
+def hasSigning = System.getenv('VELA_KEYSTORE') && System.getenv('VELA_STORE_PASSWORD')
+def generated = layout.buildDirectory.dir('generated/vela')
+def notices = layout.buildDirectory.dir('generated/velaNotices')
+android {
+    namespace 'app.vela.browser'
+    compileSdk 36
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId 'app.vela.browser'
+        minSdk 28
+        targetSdk 36
+        versionCode versionParts[0] * 1000000 + versionParts[1] * 1000 + versionParts[2]
+        versionName metadata.version
+    }
+    signingConfigs {
+        if (hasSigning) {
+            local {
+                storeFile file(System.getenv('VELA_KEYSTORE'))
+                storePassword System.getenv('VELA_STORE_PASSWORD')
+                keyAlias 'vela'
+                keyPassword System.getenv('VELA_STORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+        }
+        release {
+            if (hasSigning) signingConfig signingConfigs.local
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets {
+        release.assets.srcDir notices.get().asFile
+        main {
+            assets.srcDir generated.get().dir('assets').asFile
+            jniLibs.srcDir generated.get().dir('lib').asFile
+        }
+    }
+    buildFeatures { buildConfig true }
+    androidResources { noCompress += ['html','webp'] }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.15.0'
+    implementation 'androidx.activity:activity:1.11.0'
+}
+
+def prepareVela = tasks.register('prepareVela', Exec) {
+    workingDir file('..')
+    environment.remove('VELA_STORE_PASSWORD')
+    commandLine 'node', 'scripts/android.mjs'
+    environment 'VELA_NDK', androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath
+    inputs.files(
+        fileTree('rust') { exclude 'target/**' },
+        fileTree('../browser/src'),
+        fileTree('../browser/ui') { exclude 'vela.html' },
+        fileTree('../src'), fileTree('../assets'),
+        file('../package.json'), file('../package-lock.json'),
+        file('../scripts/android.mjs'), file('../build.mjs')
+    )
+    inputs.property('abis',System.getenv('VELA_ABIS') ?: 'all')
+    outputs.dir(generated)
+}
+tasks.named('preBuild').configure { dependsOn prepareVela }
+
+def releaseNotices = tasks.register('releaseNotices', Exec) {
+    dependsOn prepareVela
+    def listing = notices.get().file('THIRD-PARTY-NOTICES.txt').asFile
+    def libraries = configurations.named('releaseRuntimeClasspath')
+    inputs.files(file('../scripts/notices.py'), file('rust/Cargo.lock'), file('rust/Cargo.toml'), libraries)
+    outputs.file(listing)
+    workingDir file('..')
+    def python = System.getenv('PYTHON') ?: (System.getProperty('os.name').startsWith('Windows') ? 'python' : 'python3')
+    environment.remove('VELA_STORE_PASSWORD')
+    commandLine python, 'scripts/notices.py', '--android', listing.absolutePath
+    doLast {
+        def modules = libraries.get().incoming.resolutionResult.allComponents.collect { it.moduleVersion }
+            .findAll { it != null && it.group }.collect { it.toString() }.unique().sort()
+        listing.withWriterAppend('UTF-8') { out ->
+            out.println('')
+            out.println('Vela Browser | Android runtime dependencies')
+            out.println('Apache License 2.0 (full text above)')
+            modules.each { out.println(it) }
+        }
+    }
+}
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach { dependsOn releaseNotices }

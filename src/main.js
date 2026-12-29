@@ -1,4 +1,5 @@
 import { createBrowser } from './desktop.js';
+import { limits } from './transfer.js';
 import { $, $$, esc, icon, fav, themes, layouts, starts, tints } from './kit.js';
 import {
   state as s,
@@ -22,7 +23,7 @@ import {
   groups,
 } from './model.js';
 import { chromeHTML, renderPage, updateTime, tools } from './view.js';
-import { panel, modal, panels } from './panels.js';
+import { panel, modal, panels, libraryResults } from './panels.js';
 import {
   openDrawer,
   closeDrawer,
@@ -183,11 +184,26 @@ function showPanel(type, fromChild = false) {
   }
   stage();
 }
+function updateLibrary(page = 0) {
+  const box = $('#library-results', drawer);
+  if (!box || !drawer.open) return;
+  const query = $('#library-filter', drawer)?.value || '';
+  box.dataset.page = String(page);
+  box.innerHTML = libraryResults(box.dataset.kind, query, page);
+  $('.drawbody', drawer).scrollTop = 0;
+}
 function refreshPanel() {
   if (!drawer.open || !topPanel()) return;
   const area = $('.drawbody'),
     pos = area.scrollTop;
+  const filter = $('#library-filter', drawer)?.value || '';
+  const listPage = Number($('#library-results', drawer)?.dataset.page) || 0;
   drawer.innerHTML = panel(topPanel(), stack.length > 1);
+  if (filter || listPage) {
+    const field = $('#library-filter', drawer);
+    if (field) field.value = filter;
+    updateLibrary(listPage);
+  }
   $('.drawbody').scrollTop = pos;
 }
 let modalClosing = false;
@@ -368,6 +384,7 @@ document.addEventListener('focusout', (e) => {
 });
 document.addEventListener('input', (e) => {
   if (e.target.matches('#query,#urlbar')) suggest(e.target);
+  if (e.target.id === 'library-filter') updateLibrary();
 });
 document.addEventListener('pointerdown', (e) => {
   if (dropdown && !e.target.closest('.suggest,.home-search,.address')) dismissSuggest();
@@ -424,6 +441,7 @@ function bookmark() {
     s.bookmarks = s.bookmarks.filter((p) => p.url !== current().url);
     toast('Закладка удалена');
   } else {
+    if (s.bookmarks.length >= limits.bookmarks) return toast('Для новой закладки освободите место в списке');
     s.bookmarks.unshift({ ...current() });
     toast('Страница добавлена в закладки');
   }
@@ -527,6 +545,9 @@ function action(raw) {
       break;
     case 'fast':
       go(s.quick[i]);
+      break;
+    case 'pageList':
+      updateLibrary(i);
       break;
     case 'saved':
       go(s.bookmarks[i]);

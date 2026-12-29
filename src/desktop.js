@@ -1,6 +1,9 @@
 // Used only by the native binary. No remote document shares this webview.
 import { createUpdates } from './updates.js';
 import { createAssistant } from './assistant.js';
+import { createWallet } from './wallet.js';
+import { createPhoneUI } from './android.js';
+import { limits } from './transfer.js';
 import { $, esc, clock } from './kit.js';
 import {
   state as s,
@@ -32,7 +35,7 @@ function safeItem(source) {
 }
 function readProfile() {
   Object.assign(s, { windows: false, downloads: [], version: '', clearing: false });
-  Object.assign(s.settings, { savePasswords: true, restoreSession: false });
+  Object.assign(s.settings, { savePasswords: true, saveCards: true, restoreSession: false });
   let data;
   try {
     data = JSON.parse(localStorage.getItem(key));
@@ -41,8 +44,9 @@ function readProfile() {
   s.settings.restoreSession = data.restoreSession === true;
   // v0.3 wrote false even before a choice. v0.4 asks for consent at each new login.
   s.settings.savePasswords = data.passwordChoice !== 1 || data.savePasswords !== false;
-  s.history = list(data.history, 220).map(safeItem).filter(Boolean);
-  s.bookmarks = list(data.bookmarks, 2000).map(safeItem).filter(Boolean);
+  s.settings.saveCards = data.saveCards !== false;
+  s.history = list(data.history, limits.history).map(safeItem).filter(Boolean);
+  s.bookmarks = list(data.bookmarks, limits.bookmarks).map(safeItem).filter(Boolean);
   if (Array.isArray(data.quick)) s.quick = list(data.quick, 8).map(safeItem).filter(Boolean);
   for (const group of list(data.groups, 60).reverse()) {
     const items = list(group?.items, 80).map(safeItem).filter(Boolean);
@@ -68,7 +72,7 @@ function readProfile() {
 }
 
 function saveProfile() {
-  const { restoreSession, savePasswords } = s.settings;
+  const { restoreSession, savePasswords, saveCards } = s.settings;
   const spaces = s.spaces.map((sp) => {
     if (!restoreSession) return { name: sp.name };
     const tabs = sp.tabs.filter((t) => !t.priv);
@@ -85,12 +89,13 @@ function saveProfile() {
     spaces,
     restoreSession,
     savePasswords,
+    saveCards,
     passwordChoice: 1,
     space: restoreSession ? s.space : 0,
-    bookmarks: s.bookmarks.slice(0, 2000),
+    bookmarks: s.bookmarks.slice(0, limits.bookmarks),
     quick: s.quick,
     groups: groups.filter((g) => g.custom),
-    history: s.history.slice(0, 220),
+    history: s.history.slice(0, limits.history),
   };
   localStorage.setItem(key, JSON.stringify(data));
 }
@@ -107,7 +112,8 @@ export function createBrowser(api) {
     bar = document.createElement('div');
   bar.className = 'load-line';
   document.querySelector('#frame').append(bar);
-  let sessionReady = false,
+  let phone,
+    sessionReady = false,
     lastFrame = '',
     lastLayout = '',
     waiting = false,
@@ -151,7 +157,12 @@ export function createBrowser(api) {
     if (drawer.open) {
       // Clip the final destination, independent of the drawer spring's current transform.
       areas.push(
-        rect(innerWidth - 12 - drawer.offsetWidth - 2, 10, drawer.offsetWidth + 5, drawer.offsetHeight + 4)
+        rect(
+          innerWidth - (s.android ? 8 : 12) - drawer.offsetWidth - 2,
+          s.android ? 6 : 10,
+          drawer.offsetWidth + 5,
+          drawer.offsetHeight + 4
+        )
       );
     }
     if (modal.open)
@@ -210,6 +221,8 @@ export function createBrowser(api) {
     bar.classList.toggle('running', live && !!t.loading && !t.error && !preview);
     ai.sync();
     updates.sync();
+    wallet.sync();
+    phone?.sync();
     const shown = live && !preview && !s.mobile && !t.error && !ai.covers();
     const layout = shown
       ? {
@@ -219,6 +232,7 @@ export function createBrowser(api) {
         }
       : { id: null };
     layout.private = t.priv;
+    layout.covered = wallet.covers();
     const fingerprint = JSON.stringify(layout);
     if (fingerprint !== lastLayout) {
       lastLayout = fingerprint;
@@ -254,7 +268,7 @@ export function createBrowser(api) {
   });
   document.addEventListener('submit', save);
   document.addEventListener('change', (e) => {
-    if (e.target.dataset.pref === 'savePasswords') send('settings', { passwords: s.settings.savePasswords });
+    if (['savePasswords', 'saveCards'].includes(e.target.dataset.pref)) wallet.preferences();
     save();
   });
   function queueTab(t) {
@@ -302,7 +316,7 @@ export function createBrowser(api) {
         const time = clock();
         if (s.history[0]?.url === p.url) Object.assign(s.history[0], p, { time });
         else s.history.unshift({ ...p, time });
-        s.history.length = Math.min(220, s.history.length);
+        s.history.length = Math.min(limits.history, s.history.length);
         t.lastVisit = s.history[0];
         save();
       } else if (t.lastVisit?.url === p.url && msg.title && t.lastVisit.title !== p.title) {
@@ -380,7 +394,7 @@ export function createBrowser(api) {
     send('navigate', { id: t.uid, action });
   }
   function command(name, i, raw) {
-    if (updates.command(name)) return true;
+    if (wallet.command(name) || updates.command(name)) return true;
     const t = active(),
       next = space().tabs;
     switch (name) {
@@ -408,9 +422,14 @@ export function createBrowser(api) {
         if (webActive()) return false;
         api.showPanel('bookmarks');
         break;
+      case 'private':
+        if (name === 'private' && s.android && s.privateSupported === false) {
+          api.toast('Для приватных вкладок обновите Android System WebView');
+          return true;
+        }
+        return false;
       case 'new':
       case 'restore':
-      case 'private':
       case 'tab':
       case 'close':
         return false;
@@ -472,7 +491,7 @@ export function createBrowser(api) {
     return true;
   }
   function hotkey(name, shell = false) {
-    if (modal.open) return;
+    if (modal.open || wallet.covers()) return;
     if (name === 'appearance' && drawer.open && drawer.dataset.page === 'appearance') {
       api.action('dismiss');
       return;
@@ -536,8 +555,9 @@ export function createBrowser(api) {
       if (drawer.open && drawer.dataset.page === 'help') api.refreshPanel();
     },
   });
+  const wallet = createWallet({ send, schedule, api, saveProfile });
   window.__vela = (msg) => {
-    if (ai.handle(msg)) return;
+    if (wallet.handle(msg) || ai.handle(msg)) return;
     const t = lookup(msg.id);
     switch (msg.kind) {
       case 'closing':
@@ -551,9 +571,16 @@ export function createBrowser(api) {
         sessionReady = true;
         s.version = msg.version;
         s.windows = msg.windows;
+        s.android = !!msg.android;
+        document.body.classList.toggle('android', s.android);
+        s.privateSupported = msg.privateSupported;
+        if (s.android && !phone) {
+          phone = createPhoneUI({ api, ai, wallet, navigation, schedule });
+          api.render('instant');
+        }
         s.tor = msg.tor;
         updates.init(msg);
-        send('settings', { passwords: s.settings.savePasswords });
+        wallet.init(msg);
         if (msg.url) {
           const p = realPage(msg.url);
           if (p) {
@@ -562,6 +589,16 @@ export function createBrowser(api) {
           }
         }
         schedule();
+        break;
+      case 'external':
+        if (s.android && !wallet.covers()) {
+          const p = realPage(msg.url);
+          if (p && canAdd()) {
+            api.dismissAll();
+            newTab(page('home'), false);
+            navigate(p);
+          }
+        }
         break;
       case 'state':
         if (t) state(msg, t);
@@ -603,7 +640,7 @@ export function createBrowser(api) {
       case 'loginsCleared':
         s.erasing = false;
         if (drawer.open && drawer.dataset.page === 'forgetLogins') api.action('prevpanel');
-        api.toast(msg.ok ? 'Сохранённые пароли Vela удалены' : 'Не удалось удалить сохранённые пароли');
+        api.toast(msg.ok ? 'Старые пароли WebView2 удалены' : 'Не удалось удалить сохранённые пароли');
         break;
       case 'cache':
         s.clearing = false;

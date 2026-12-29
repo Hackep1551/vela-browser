@@ -1,0 +1,871 @@
+package app.vela.browser;
+
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Message;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.webkit.ProfileStore;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+public final class BrowserActivity extends ComponentActivity {
+    private static final String ORIGIN = "https://vela.browser";
+    private static final String EPHEMERAL = "vela-private-";
+    private final ActivityResultLauncher<String[]> chooseDocument =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), this::selectedFile);
+    private final Map<Long, Tab> tabs = new HashMap<>();
+    private NativeBridge bridge;
+    private WebView shell;
+    private FrameLayout screen, root;
+    private GuestLayer layer;
+    private Tab shown;
+    private View media;
+    private WebChromeClient.CustomViewCallback endMedia;
+    private ValueCallback<Uri[]> picker;
+    private WebView pickerOwner;
+    private long nextDocument;
+    private String incognito, watch;
+    private boolean privateSupported, testing, loaded, paused, finishing, protectedUi, pagePrivate;
+    private String pendingLink;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        testing = BuildConfig.DEBUG && getIntent().getBooleanExtra("velaTest", false);
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
+        screen = new FrameLayout(this);
+        root = new FrameLayout(this);
+        screen.setBackgroundColor(Color.rgb(16, 25, 37));
+        screen.addView(root, match());
+        setContentView(screen);
+        configureInsets();
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                navigateBack();
+            }
+        });
+        bridge = new NativeBridge(getNoBackupFilesDir(), () -> exchange(NativeBridge.DRAIN, "", 0));
+        privateSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
+        clearPrivateProfiles();
+        if (!bridge.start(getNoBackupFilesDir().getAbsolutePath(), incoming(getIntent()), testing)) {
+            unavailable("Не удалось открыть профиль Vela.");
+            return;
+        }
+        watch = bridge.watch(testing);
+        shell = new WebView(this);
+        shell.setBackgroundColor(Color.TRANSPARENT);
+        configure(shell, true);
+        shell.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        shell.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return true;
+            }
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if ("data".equals(request.getUrl().getScheme()))
+                    return null;
+                if (request.isForMainFrame() && (ORIGIN + "/").equals(request.getUrl().toString())) {
+                    try {
+                        return new WebResourceResponse("text/html", "UTF-8", 200, "OK",
+                                Collections.singletonMap("Cache-Control", "no-store"),
+                                getAssets().open("vela.html"));
+                    } catch (IOException ignored) {
+                    }
+                }
+                return blocked();
+            }
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                unavailable("Интерфейс Vela остановлен. Откройте приложение заново.");
+                return true;
+            }
+        });
+        shell.setWebChromeClient(new Chrome(null));
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(shell, "ipc", Collections.singleton(ORIGIN),
+                    (view, message, origin, mainFrame, replyProxy) -> {
+                        if (view != shell || !mainFrame || !ORIGIN.equals(origin.toString()) || finishing)
+                            return;
+                        String payload = message.getData();
+                        if (payload != null && payload.length() <= 330000)
+                            exchange(NativeBridge.COMMAND, payload, 0);
+                    });
+        } else {
+            unavailable("Обновите Android System WebView, чтобы запустить Vela.");
+            return;
+        }
+        root.addView(shell, match());
+        layer = new GuestLayer(this);
+        layer.setVisibility(View.INVISIBLE);
+        root.addView(layer, match());
+        shell.loadUrl(ORIGIN + "/");
+    }
+
+    private void configureInsets() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            screen.setOnApplyWindowInsetsListener((v, insets) -> {
+                Insets area = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                root.setPadding(area.left, area.top, area.right, area.bottom);
+                return WindowInsets.CONSUMED;
+            });
+            screen.requestApplyInsets();
+        } else {
+            screen.setFitsSystemWindows(true);
+        }
+    }
+
+    private void frame(String skin) {
+        boolean light = "dawn".equals(skin);
+        int color = light                ? Color.rgb(255, 252, 247)
+                : "orbit".equals(skin) ? Color.rgb(24, 24, 31)
+                                         : Color.rgb(17, 28, 45);
+        screen.setBackgroundColor(color);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (controller != null)
+                controller.setSystemBarsAppearance(light ? flags : 0, flags);
+        } else {
+            getWindow().setStatusBarColor(color);
+            getWindow().setNavigationBarColor(color);
+            screen.setSystemUiVisibility(light
+                            ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                            : 0);
+        }
+    }
+
+    private void unavailable(String message) {
+        TextView text = new TextView(this);
+        text.setText(message);
+        text.setGravity(Gravity.CENTER);
+        text.setTextSize(17);
+        text.setPadding(48, 48, 48, 48);
+        text.setTextColor(Color.WHITE);
+        setContentView(text);
+    }
+
+    private static FrameLayout.LayoutParams match() {
+        return new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    private String incoming(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()))
+            return "";
+        String url = intent.getDataString();
+        return url != null && bridge.allowed(url) ? url : "";
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String url = incoming(intent);
+        if (!url.isEmpty()) {
+            if (loaded)
+                ui("external", "url", url);
+            else
+                pendingLink = url;
+        }
+    }
+
+    private static WebResourceResponse blocked() {
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", Collections.emptyMap(),
+                new ByteArrayInputStream(new byte[0]));
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configure(WebView web, boolean chrome) {
+        WebSettings settings = web.getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setSafeBrowsingEnabled(true);
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setGeolocationEnabled(false);
+        settings.setSupportMultipleWindows(!chrome);
+        settings.setBlockNetworkLoads(chrome);
+        settings.setUseWideViewPort(!chrome);
+        settings.setLoadWithOverviewMode(!chrome);
+        settings.setSupportZoom(!chrome);
+        settings.setBuiltInZoomControls(!chrome);
+        settings.setDisplayZoomControls(false);
+        web.setHorizontalScrollBarEnabled(false);
+        web.setVerticalScrollBarEnabled(false);
+        web.setSaveEnabled(false);
+        web.setOverScrollMode(chrome ? View.OVER_SCROLL_NEVER : View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+    }
+
+    private void ui(String kind, Object... values) {
+        try {
+            JSONObject msg = new JSONObject().put("kind", kind);
+            for (int i = 0; i < values.length; i += 2) msg.put((String) values[i], values[i + 1]);
+            deliver(msg);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    private void deliver(JSONObject msg) throws JSONException {
+        if (shell == null || finishing)
+            return;
+        if ("ready".equals(msg.optString("kind"))) {
+            loaded = true;
+            msg.put("privateSupported", privateSupported);
+        }
+        shell.evaluateJavascript(
+                "window.__vela?.(JSON.parse(" + JSONObject.quote(msg.toString()) + "))", null);
+        if (loaded && pendingLink != null) {
+            String url = pendingLink;
+            pendingLink = null;
+            ui("external", "url", url);
+        }
+    }
+
+    private void exchange(int kind, String raw, long ticket) {
+        if (finishing || bridge == null || shell == null)
+            return;
+        Tab active = shown;
+        boolean live = active != null && !active.secret && !active.loading && !active.failed && !paused
+                && layer.available() && media == null;
+        String url = live ? active.web.getUrl() : "";
+        String data = bridge.exchange(
+                kind, raw, ticket, url == null ? "" : url, live ? active.id : 0, live ? active.document : 0);
+        if (data == null || data.equals("[]"))
+            return;
+        try {
+            JSONArray batch = new JSONArray(data);
+            for (int i = 0; i < batch.length(); i++) {
+                JSONObject item = batch.getJSONObject(i);
+                switch (item.getString("channel")) {
+                    case "host":
+                        host(item.getJSONObject("command"));
+                        break;
+                    case "ui":
+                        deliver(item.getJSONObject("message"));
+                        break;
+                    case "guest":
+                        evaluate(item);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        } catch (JSONException error) {
+            ui("toast", "message", "Команда Vela недоступна.");
+        }
+    }
+
+    private boolean matches(Tab tab, long document, String url) {
+        return tab != null && shown == tab && !tab.secret && tab.document == document && !tab.loading
+                && !tab.failed && !paused && media == null && layer.available()
+                && url.equals(tab.web.getUrl());
+    }
+
+    private void evaluate(JSONObject job) throws JSONException {
+        long ticket = job.getLong("ticket"), key = job.getLong("key");
+        String url = job.getString("at");
+        Tab tab = tabs.get(job.getLong("id"));
+        if (!matches(tab, key, url)) {
+            shell.post(() -> exchange(NativeBridge.RESULT, "null", ticket));
+            return;
+        }
+        tab.web.evaluateJavascript(job.getString("script"), result -> {
+            boolean valid = matches(tab, key, url) && result != null && result.length() <= 300000;
+            exchange(NativeBridge.RESULT, valid ? result : "null", ticket);
+        });
+    }
+
+    private void host(JSONObject command) throws JSONException {
+        long id = command.optLong("id");
+        Tab tab = tabs.get(id);
+        switch (command.getString("cmd")) {
+            case "open":
+                String url = command.getString("url");
+                boolean secret = command.getBoolean("private");
+                if (tab == null) {
+                    if (tabs.size() >= 128) {
+                        ui("error", "id", id, "message", "Закройте несколько вкладок");
+                        return;
+                    }
+                    if (secret && !privateSupported) {
+                        ui("error", "id", id, "message",
+                                "Для приватной вкладки обновите Android System WebView.");
+                        return;
+                    }
+                    try {
+                        tab = new Tab(id, secret);
+                        tabs.put(id, tab);
+                    } catch (RuntimeException unavailable) {
+                        ui("error", "id", id, "message", "Не удалось создать отдельный профиль.");
+                        return;
+                    }
+                }
+                if (tab.secret == secret && bridge.allowed(url)) {
+                    tab.loading = true;
+                    tab.failed = false;
+                    tab.web.loadUrl(url);
+                }
+                break;
+            case "show":
+                show(command.getJSONObject("layout"));
+                break;
+            case "close":
+                destroy(id);
+                break;
+            case "focus":
+                shell.requestFocus();
+                break;
+            case "frame":
+                frame(command.optString("skin"));
+                break;
+            case "navigate":
+                if (tab == null)
+                    return;
+                switch (command.getString("action")) {
+                    case "back":
+                        if (tab.web.canGoBack())
+                            tab.web.goBack();
+                        break;
+                    case "forward":
+                        if (tab.web.canGoForward())
+                            tab.web.goForward();
+                        break;
+                    case "reload":
+                        tab.failed = false;
+                        tab.web.reload();
+                        break;
+                    case "stop":
+                        tab.web.stopLoading();
+                        tab.loading = false;
+                        tab.state(false);
+                        break;
+                    default:
+                        break;
+                }
+                break;
+            case "zoom":
+                if (tab != null)
+                    tab.web.getSettings().setTextZoom((int) Math.round(command.getDouble("scale") * 100));
+                break;
+            case "clearCache":
+                shell.clearCache(true);
+                ui("cache", "ok", true);
+                break;
+            case "downloads":
+                try {
+                    startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+                } catch (ActivityNotFoundException unavailable) {
+                    ui("toast", "message", "Откройте папку «Загрузки».");
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void show(JSONObject layout) {
+        long id = layout.optLong("id");
+        Tab next = tabs.get(id);
+        pagePrivate = layout.optBoolean("private");
+        if (next != null && pagePrivate != next.secret)
+            next = null;
+        boolean cover = layout.optBoolean("covered");
+        boolean secure = cover || pagePrivate;
+        if (protectedUi != secure) {
+            protectedUi = secure;
+            if (secure)
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            else
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        if (next != shown) {
+            if (media != null)
+                closeMedia();
+            if (shown != null)
+                shown.web.onPause();
+            layer.removeAllViews();
+            shown = next;
+            if (shown != null) {
+                layer.addView(shown.web, match());
+                if (!paused)
+                    shown.web.onResume();
+            }
+        }
+        if (next == null)
+            layer.setVisibility(View.INVISIBLE);
+        else
+            layer.place(layout, getResources().getDisplayMetrics().density);
+        if (cover)
+            shell.requestFocus();
+    }
+
+    private void clearPrivateProfiles() {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            try {
+                ProfileStore store = ProfileStore.getInstance();
+                for (String name : new ArrayList<>(store.getAllProfileNames())) {
+                    if (name.startsWith(EPHEMERAL))
+                        store.deleteProfile(name);
+                }
+            } catch (RuntimeException ignored) {
+                // Profiles may still be unloading. Each new session uses a fresh name.
+            }
+        }
+    }
+
+    private void destroy(long id) {
+        Tab tab = tabs.remove(id);
+        if (tab == null)
+            return;
+        if (tab == shown) {
+            closeMedia();
+            layer.removeAllViews();
+            layer.setVisibility(View.INVISIBLE);
+            shown = null;
+        }
+        if (tab.web == pickerOwner)
+            finishPick(null);
+        tab.web.destroy();
+        if (tab.secret && tabs.values().stream().noneMatch(other -> other.secret)) {
+            String old = incognito;
+            incognito = null;
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                try {
+                    ProfileStore.getInstance().deleteProfile(old);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+    }
+
+    private final class Tab {
+        final long id;
+        final boolean secret;
+        final WebView web;
+        boolean failed, loading = true, posted;
+        long document;
+        String location = "";
+
+        Tab(long id, boolean secret) {
+            this.id = id;
+            this.secret = secret;
+            web = new WebView(BrowserActivity.this);
+            if (secret) {
+                if (incognito == null)
+                    incognito = EPHEMERAL + UUID.randomUUID();
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    try {
+                        WebViewCompat.setProfile(web, incognito);
+                    } catch (RuntimeException error) {
+                        web.destroy();
+                        throw error;
+                    }
+                } else {
+                    web.destroy();
+                    throw new IllegalStateException("Separate profile unavailable");
+                }
+                web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            }
+            configure(web, false);
+            WebSettings options = web.getSettings();
+            if (secret)
+                options.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
+            if (!secret && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(web, watch, Collections.singleton("*"));
+            }
+            web.setWebViewClient(new Site(this));
+            web.setWebChromeClient(new Chrome(this));
+            web.setDownloadListener(
+                    (url, agent, disposition, mime, length) -> confirmDownload(this, url, disposition, mime));
+            web.setOnLongClickListener(v -> {
+                WebView.HitTestResult hit = web.getHitTestResult();
+                if (hit == null || hit.getExtra() == null
+                        || (hit.getType() != WebView.HitTestResult.SRC_ANCHOR_TYPE
+                                && hit.getType() != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE))
+                    return false;
+                String url = hit.getExtra();
+                if (!bridge.allowed(url))
+                    return false;
+                new AlertDialog.Builder(BrowserActivity.this)
+                        .setTitle(Uri.parse(url).getHost())
+                        .setItems(new String[] {"Открыть в новой вкладке", "Скопировать ссылку"},
+                                (d, i) -> {
+                                    if (shown != this)
+                                        return;
+                                    if (i == 0)
+                                        ui("popup", "id", id, "url", url);
+                                    else
+                                        getSystemService(android.content.ClipboardManager.class)
+                                                .setPrimaryClip(
+                                                        android.content.ClipData.newPlainText("Ссылка", url));
+                                })
+                        .show();
+                return true;
+            });
+        }
+
+        void state(boolean finished) {
+            if (finishing || tabs.get(id) != this)
+                return;
+            String url = web.getUrl();
+            if (url != null && bridge.allowed(url))
+                location = url;
+            if (location.isEmpty())
+                return;
+            String title = web.getTitle();
+            if (title == null)
+                title = "";
+            title = title.replaceAll("[\\p{Cc}\\u202a-\\u202e\\u2066-\\u2069]", "");
+            if (title.length() > 210)
+                title = title.substring(0, 210);
+            ui("state", "id", id, "url", location, "title", title, "loading", loading, "finished",
+                    finished && !failed, "back", web.canGoBack(), "forward", web.canGoForward(), "error",
+                    failed ? "Не удалось загрузить страницу. Проверьте соединение и адрес."
+                           : JSONObject.NULL);
+        }
+
+        void started(String url) {
+            if (!bridge.allowed(url)) {
+                web.stopLoading();
+                return;
+            }
+            if (shown == this)
+                exchange(NativeBridge.NAVIGATION, "", 0);
+            document = ++nextDocument;
+            location = url;
+            loading = true;
+            failed = false;
+            posted = false;
+            state(false);
+        }
+    }
+
+    private final class Site extends WebViewClient {
+        final Tab tab;
+        Site(Tab tab) {
+            this.tab = tab;
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            if (!request.isForMainFrame())
+                return false;
+            String url = request.getUrl().toString();
+            if (bridge.allowed(url))
+                return false;
+            if (shown == tab && request.hasGesture())
+                ui("toast", "message", "Vela открывает только веб-адреса HTTP и HTTPS.");
+            return true;
+        }
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            String host = uri.getHost();
+            if (host != null
+                    && (host.equalsIgnoreCase("vela.browser") || host.equalsIgnoreCase("vela.browser.")))
+                return blocked();
+            if (request.isForMainFrame() && !bridge.allowed(uri.toString()))
+                return blocked();
+            return null;
+        }
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap icon) {
+            tab.started(url);
+        }
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            if (tabs.get(tab.id) != tab || !url.equals(view.getUrl()) || !bridge.allowed(url))
+                return;
+            if (!tab.secret && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+                view.evaluateJavascript(
+                        "if (!Object.prototype.hasOwnProperty.call(window,'__velaField')) {" + watch + "}",
+                        null);
+            tab.loading = false;
+            tab.state(!tab.posted);
+            tab.posted = true;
+        }
+        @Override
+        public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+            if (bridge.allowed(url) && !tab.loading && !url.equals(tab.location)) {
+                if (tab == shown)
+                    exchange(NativeBridge.NAVIGATION, "", 0);
+                tab.document = ++nextDocument;
+                tab.location = url;
+                tab.state(true);
+            }
+        }
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (!request.isForMainFrame() || !request.getUrl().toString().equals(view.getUrl()))
+                return;
+            tab.failed = true;
+            tab.loading = false;
+            tab.state(false);
+        }
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            destroy(tab.id);
+            ui("error", "id", tab.id, "message", "Страница закрылась. Перезагрузите её.");
+            return true;
+        }
+    }
+
+    private final class Chrome extends WebChromeClient {
+        private final Tab tab;
+        Chrome(Tab tab) {
+            this.tab = tab;
+        }
+
+        @Override
+        public void onReceivedTitle(WebView view, String title) {
+            if (tab != null)
+                tab.state(false);
+        }
+        @Override
+        public void onPermissionRequest(PermissionRequest request) {
+            request.deny();
+        }
+        @Override
+        public boolean onCreateWindow(WebView view, boolean dialog, boolean gesture, Message result) {
+            if (tab == null || !gesture || shown != tab || !layer.available())
+                return false;
+            WebView popup = new WebView(BrowserActivity.this);
+            popup.getSettings().setJavaScriptEnabled(false);
+            popup.getSettings().setAllowContentAccess(false);
+            popup.getSettings().setAllowFileAccess(false);
+            popup.getSettings().setBlockNetworkLoads(true);
+            popup.setWebViewClient(new WebViewClient() {
+                boolean consumed;
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                    String url = request.getUrl().toString();
+                    if (!consumed && shown == tab && request.isForMainFrame() && bridge.allowed(url)) {
+                        consumed = true;
+                        ui("popup", "id", tab.id, "url", url);
+                    }
+                    return true;
+                }
+            });
+            WebView.WebViewTransport transport = (WebView.WebViewTransport) result.obj;
+            transport.setWebView(popup);
+            result.sendToTarget();
+            shell.postDelayed(popup::destroy, 5000);
+            return true;
+        }
+        @Override
+        public void onShowCustomView(View view, CustomViewCallback callback) {
+            if (tab == null || shown != tab || media != null) {
+                callback.onCustomViewHidden();
+                return;
+            }
+            media = view;
+            endMedia = callback;
+            root.setVisibility(View.INVISIBLE);
+            screen.addView(media, match());
+            if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null)
+                getWindow().getInsetsController().hide(WindowInsets.Type.systemBars());
+        }
+        @Override
+        public void onHideCustomView() {
+            closeMedia();
+        }
+
+        @Override
+        public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> reply, FileChooserParams params) {
+            if (picker != null || (tab != null && (shown != tab || !layer.available())))
+                return false;
+            picker = reply;
+            pickerOwner = view;
+            String[] accepted = params.getAcceptTypes();
+            String[] types = tab != null && accepted.length == 1 && accepted[0].contains("/")
+                    ? accepted
+                    : new String[] {"*/*"};
+            try {
+                chooseDocument.launch(types);
+            } catch (ActivityNotFoundException error) {
+                finishPick(null);
+            }
+            return true;
+        }
+    }
+
+    private void finishPick(Uri[] files) {
+        ValueCallback<Uri[]> pending = picker;
+        picker = null;
+        pickerOwner = null;
+        if (pending != null)
+            pending.onReceiveValue(files);
+    }
+    private void selectedFile(Uri uri) {
+        if (picker == null)
+            return;
+        if (uri == null || !"content".equals(uri.getScheme())
+                || (pickerOwner != shell && (shown == null || pickerOwner != shown.web)))
+            finishPick(null);
+        else
+            finishPick(new Uri[] {uri});
+    }
+
+    private void confirmDownload(Tab tab, String url, String disposition, String mime) {
+        if (tab != shown || !bridge.allowed(url) || !layer.available())
+            return;
+        String guessed = URLUtil.guessFileName(url, disposition, mime).replaceAll("[^\\p{L}\\p{N}_. -]", "_");
+        if (guessed.trim().isEmpty() || guessed.equals(".") || guessed.equals(".."))
+            guessed = "download";
+        String name = guessed.substring(0, Math.min(guessed.length(), 120));
+        new AlertDialog.Builder(this)
+                .setTitle("Скачать файл?")
+                .setMessage(name + "\n" + Uri.parse(url).getHost() + "\nФайл останется в папке «Загрузки».")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Скачать",
+                        (d, which) -> {
+                            if (shown != tab)
+                                return;
+                            try {
+                                DownloadManager.Request request =
+                                        new DownloadManager.Request(Uri.parse(url))
+                                                .setNotificationVisibility(
+                                                        DownloadManager.Request
+                                                                .VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                                .setTitle(name);
+                                if (Build.VERSION.SDK_INT >= 29)
+                                    request.setDestinationInExternalPublicDir(
+                                            Environment.DIRECTORY_DOWNLOADS, name);
+                                else
+                                    request.setDestinationInExternalFilesDir(
+                                            this, Environment.DIRECTORY_DOWNLOADS, name);
+                                getSystemService(DownloadManager.class).enqueue(request);
+                                ui("toast", "message", "Загрузка передана Android");
+                            } catch (RuntimeException ex) {
+                                ui("toast", "message", "Не удалось начать загрузку.");
+                            }
+                        })
+                .show();
+    }
+
+    private void closeMedia() {
+        if (media == null)
+            return;
+        screen.removeView(media);
+        media = null;
+        root.setVisibility(View.VISIBLE);
+        if (Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null)
+            getWindow().getInsetsController().show(WindowInsets.Type.systemBars());
+        WebChromeClient.CustomViewCallback callback = endMedia;
+        endMedia = null;
+        if (callback != null)
+            callback.onCustomViewHidden();
+    }
+    private void navigateBack() {
+        if (media != null) {
+            closeMedia();
+            return;
+        }
+        if (!loaded || shell == null) {
+            finish();
+            return;
+        }
+        shell.evaluateJavascript("window.__velaBack?.() === true", result -> {
+            if (!"true".equals(result))
+                moveTaskToBack(true);
+        });
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (shown != null)
+            shown.web.onPause();
+        if (shell != null)
+            shell.onPause();
+        CookieManager.getInstance().flush();
+    }
+    @Override
+    protected void onStop() {
+        if (loaded && pickerOwner != shell) {
+            paused = true;
+            exchange(NativeBridge.SUSPEND, "", 0);
+        }
+        super.onStop();
+    }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        boolean restore = paused;
+        paused = false;
+        if (shell != null)
+            shell.onResume();
+        if (shown != null)
+            shown.web.onResume();
+        if (restore)
+            exchange(NativeBridge.RESUME, "", 0);
+    }
+    @Override
+    protected void onDestroy() {
+        finishing = true;
+        finishPick(null);
+        closeMedia();
+        for (long id : new ArrayList<>(tabs.keySet())) destroy(id);
+        if (shell != null) {
+            root.removeView(shell);
+            shell.destroy();
+            shell = null;
+        }
+        if (bridge != null)
+            bridge.release();
+        super.onDestroy();
+    }
+}

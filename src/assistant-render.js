@@ -77,7 +77,7 @@ export function setup(connection, canRemember, remembered) {
  <input id="ai-model" type="text" autocomplete="off" maxlength="180" dir="ltr" spellcheck="false" required value="${esc(connection?.model || '')}" placeholder="Идентификатор модели">
  <small id="ai-model-help" role="status" hidden></small>
  </div>
- ${canRemember ? `<label class="ai-checkbox"><input type="checkbox" id="ai-remember" ${remembered ? 'checked' : ''}><span>Запомнить на этом компьютере<small>Ключ зашифрует Windows. Без отметки он действует до закрытия Vela.</small></span></label>` : `<small class="ai-life">Ключ хранится в памяти до закрытия Vela.</small>`}
+ ${canRemember ? `<label class="ai-checkbox"><input type="checkbox" id="ai-remember" ${remembered ? 'checked' : ''}><span>Запомнить на этом устройстве<small>Ключ защитит системное хранилище. Без отметки он действует до закрытия Vela.</small></span></label>` : `<small class="ai-life">Ключ хранится в памяти до закрытия Vela.</small>`}
  <p id="ai-error" role="alert"></p>
  <button type="submit" class="ai-yes" id="ai-connect">${connection ? 'Сохранить' : 'Перейти к чату'}${icon('ArrowRight', 17)}</button>
  ${connection ? `<div class="ai-pair"><button type="button" data-ai="return">Отмена</button><button type="button" class="ai-forget" data-ai="forget">Забыть ключ</button></div>` : ''}

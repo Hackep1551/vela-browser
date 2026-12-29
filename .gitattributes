@@ -4,3 +4,6 @@
 *.rgba binary
 *.png binary
 *.jpg binary
+*.jar binary
+*.bat text eol=crlf
+android/gradlew text eol=lf

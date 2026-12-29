@@ -35,7 +35,7 @@ function velaGuide(options) {
   const login = () =>
     Array.from(
       document.querySelectorAll(
-        'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete^="cc-"],input[autocomplete$="-password"]'
+        'input[type="password"],input[autocomplete="one-time-code"],input[autocomplete*="cc-" i],input[autocomplete$="-password"]'
       )
     ).some((el) => {
       const box = el.getBoundingClientRect();

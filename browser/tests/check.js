@@ -1,6 +1,7 @@
 async function check(
   { online, base, restarting, linux, windows, search, localModel, localSite },
-  assistantCheck
+  assistantCheck,
+  walletCheck
 ) {
   const $ = (q) => document.querySelector(q);
   const buttons = (name) => [...document.querySelectorAll('[data-do="' + name + '"]')];
@@ -151,6 +152,7 @@ async function check(
     if (windows) await checked('prompts-on');
     await checked('prepare');
     await assistantCheck({ base, windows, $, assert, click, checked, enter, wait, pause, send });
+    await walletCheck({ $, wait, checked, pause, assert, send, click, windows });
     await checked('prepare');
     click('bookmark');
     assert($('.lit'), 'bookmark star');

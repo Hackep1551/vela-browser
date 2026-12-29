@@ -1,5 +1,7 @@
 //! Fixed, narrowly scoped operations on the foreground document.
 //! Never interpolate a model-supplied expression into a site's JavaScript.
+#[cfg(target_os = "android")]
+use crate::WebView;
 use crate::{
     browser::{Message, Tx, send},
     protocol::{Id, web_url},
@@ -11,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+#[cfg(not(target_os = "android"))]
 use wry::WebView;
 
 const SCRIPT: &str = include_str!("../ui/guide.js");

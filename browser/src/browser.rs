@@ -23,6 +23,8 @@ pub enum Message {
     Command(Command),
     Page(u64, Signal),
     Warm,
+    Wallet(crate::wallet::Event),
+    Form(crate::forms::Event),
     Release(crate::updates::ResultState),
     Cleared { logins: bool, ok: bool },
     TestResult(bool),
@@ -81,6 +83,7 @@ fn guide_page<'a>(
     let id = visible?;
     let g = guests.get(&id)?;
     if layout.private
+        || layout.covered
         || layout.id != visible
         || !layout.masks.is_empty()
         || g.private
@@ -109,7 +112,8 @@ pub struct Browser {
     visible: Option<Id>,
     startup: Option<String>,
     testing: bool,
-    passwords: bool,
+    forms: crate::forms::Forms,
+    wallet: crate::wallet::Wallet,
     ready: bool,
     checking_updates: bool,
     assistant: crate::assistant::Assistant,
@@ -125,7 +129,10 @@ impl Browser {
         startup: Option<String>,
         testing: bool,
     ) -> Self {
+        let wallet =
+            crate::wallet::Wallet::new(&root, testing || cfg!(feature = "ui-test"), tx.clone());
         Self {
+            wallet,
             host,
             ui,
             tx,
@@ -141,7 +148,7 @@ impl Browser {
             testing,
             ready: false,
             checking_updates: false,
-            passwords: cfg!(windows),
+            forms: crate::forms::Forms::new(testing),
             generation: 0,
         }
     }
@@ -154,6 +161,10 @@ impl Browser {
             self.host.window.set_title("Vela");
         }
         self.assistant.cancel();
+        self.forms.reset();
+        if self.ready {
+            self.wallet.enqueue(crate::wallet::Task::Lock);
+        }
         self.ready = true;
         let url = self.startup.take();
         self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"tor":crate::tor::available(),"url":url}));
@@ -180,6 +191,10 @@ impl Browser {
     pub fn sender(&self) -> Tx {
         self.tx.clone()
     }
+    #[cfg(windows)]
+    pub fn password_prompts(&self) -> bool {
+        self.forms.passwords && !self.placement.private
+    }
     pub fn page_count(&self) -> usize {
         self.guests.len()
     }
@@ -199,7 +214,7 @@ impl Browser {
         let key = self.generation;
         let view = self
             .engines
-            .make(&self.host, &self.tx, key, private, self.passwords)?;
+            .make(&self.host, &self.tx, key, private, self.testing)?;
         Ok(Guest {
             view,
             key,
@@ -300,7 +315,11 @@ impl Browser {
             return;
         }
         let old = self.visible;
+        let was_covered = self.placement.covered;
         if old != layout.id || layout.private {
+            if let Some(reply) = self.forms.reset() {
+                self.push(reply)
+            }
             let view = old.and_then(|id| self.guests.get(&id)).map(|g| &g.view);
             if let Some(m) = self.guide.reset(view, false) {
                 self.push(m)
@@ -314,14 +333,27 @@ impl Browser {
             self.visible = None;
         }
         if layout.private {
+            if !self.placement.private {
+                self.wallet.enqueue(crate::wallet::Task::Lock);
+            }
             self.assistant.cancel();
         }
         self.placement = layout;
         if let Some(id) = self.placement.id
             && let Some(tab) = self.guests.get(&id)
         {
+            // A native child window would otherwise cover the credential dialog.
+            // Keep its identity so the consent ticket remains bound to this document.
+            if self.placement.covered {
+                let _ = tab.view.set_visible(false);
+                if !was_covered {
+                    let _ = self.ui.focus();
+                }
+                self.visible = Some(id);
+                return;
+            }
             let show = engine::place(&tab.view, &self.placement, self.host.window.scale_factor());
-            if show && self.visible != Some(id) {
+            if show && (self.visible != Some(id) || was_covered) {
                 let _ = tab.view.set_visible(true);
                 if self.placement.masks.is_empty() {
                     let _ = tab.view.focus();
@@ -373,19 +405,18 @@ impl Browser {
             Command::Focus {} => {
                 let _ = self.ui.focus();
             }
-            Command::Settings { passwords } => {
-                self.passwords = passwords && cfg!(windows);
-                #[cfg(windows)]
-                for guest in self
-                    .guests
-                    .values()
-                    .chain(self.spare.iter())
-                    .filter(|t| !t.private)
-                {
-                    if windows_host::passwords(&guest.view, self.passwords).is_err() {
-                        self.toast("Эта версия WebView2 не поддерживает сохранение паролей");
-                        break;
-                    }
+            Command::Settings { passwords, cards } => {
+                if let Some(reply) = self.forms.settings(passwords, cards) {
+                    self.push(reply)
+                }
+            }
+            Command::Form { request } => {
+                if self.placement.covered {
+                    return;
+                }
+                let page = guide_page(&self.guests, self.visible, &self.placement);
+                if let Some(reply) = self.forms.request(request, page, &self.wallet, &self.tx) {
+                    self.push(reply)
                 }
             }
             action @ (Command::ClearCache {} | Command::ClearSavedLogins {}) => {
@@ -424,6 +455,21 @@ impl Browser {
                         .is_some_and(|t| t.private);
                 if let Some(event) = self.assistant.request(*request, &self.tx, private) {
                     self.push(event)
+                }
+            }
+            Command::Wallet { call, request } => {
+                if self.placement.private
+                    || self
+                        .guests
+                        .get(&self.visible.unwrap_or_default())
+                        .is_some_and(|g| g.private)
+                {
+                    self.push(json!({"kind":"wallet","call":call,"error":"В приватной вкладке хранилище отключено."}));
+                } else if !self.wallet.enqueue(crate::wallet::Task::Shell {
+                    call,
+                    request: *request,
+                }) {
+                    self.push(json!({"kind":"wallet","call":call,"error":"Хранилище занято. Повторите чуть позже."}));
                 }
             }
             Command::CheckUpdates {} => {
@@ -467,6 +513,9 @@ impl Browser {
         let mut finished = false;
         match signal {
             Signal::Starting => {
+                if shown && let Some(msg) = self.forms.reset() {
+                    let _ = self.ui.evaluate_script(&format!("window.__vela?.({msg})"));
+                }
                 if shown && let Some(msg) = self.guide.reset(Some(&g.view), true) {
                     let _ = self.ui.evaluate_script(&format!("window.__vela?.({msg})"));
                 }
@@ -546,6 +595,43 @@ impl Browser {
                 self.push(json!({"kind":"key","name":name,"shell":!cfg!(target_os="macos")}))
             }
             Message::Page(key, signal) => self.page(key, signal),
+            Message::Form(event) => {
+                if self.placement.covered {
+                    return;
+                }
+                let page = guide_page(&self.guests, self.visible, &self.placement);
+                if let Some(reply) = self.forms.event(event, page, &self.wallet) {
+                    self.push(reply)
+                }
+            }
+            Message::Wallet(event) => {
+                use crate::wallet::Event;
+                if self.placement.private {
+                    return;
+                }
+                match event {
+                    Event::Locked => self.push(json!({"kind":"walletLocked"})),
+                    Event::Saved { message } => {
+                        self.forms.cancel_fill();
+                        self.toast(message)
+                    }
+                    Event::Reply { call, mut result } => {
+                        result["kind"] = json!("wallet");
+                        result["call"] = json!(call);
+                        let script = zeroize::Zeroizing::new(format!("window.__vela?.({result})"));
+                        if let Some(Value::String(secret)) = result.pointer_mut("/data/password") {
+                            zeroize::Zeroize::zeroize(secret);
+                        }
+                        let _ = self.ui.evaluate_script(script.as_str());
+                    }
+                    Event::Fill { ticket, item } => {
+                        let page = guide_page(&self.guests, self.visible, &self.placement);
+                        if let Some(reply) = self.forms.fill(ticket, item, page, &self.tx) {
+                            self.push(reply)
+                        }
+                    }
+                }
+            }
             Message::Release(result) => {
                 self.checking_updates = false;
                 self.push(json!({"kind":"release", "result":result}));

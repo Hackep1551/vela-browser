@@ -80,10 +80,11 @@ impl Check {
     pub fn start(&self, b: &Browser) {
         self.log("interface");
         let js = format!(
-            "({})({},{});",
+            "({})({},{},{});",
             include_str!("../tests/check.js"),
             json!({"online":self.online,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
-            include_str!("../tests/assistant.js")
+            include_str!("../tests/assistant.js"),
+            include_str!("../tests/wallet.js")
         );
         let _ = b.ui.evaluate_script(&js);
     }
@@ -107,7 +108,8 @@ impl Check {
                 let ok = b
                     .visible_view()
                     .and_then(|view| crate::windows_host::password_prompts_enabled(view).ok())
-                    == Some(s == "prompts-on");
+                    == Some(false)
+                    && b.password_prompts() == (s == "prompts-on");
                 b.push(json!({"kind":"checked","ok":ok}));
                 None
             }
@@ -128,6 +130,17 @@ impl Check {
                         .and_then(|v| v.url().ok())
                         .is_some_and(|v| v == format!("{}{suffix}", self.base));
                 b.push(json!({"kind":"checked","ok":ok}));
+                None
+            }
+            step if !self.online && step.starts_with("form-") => {
+                if let Some(view) = b.visible_view() {
+                    let sender = b.sender();
+                    let script =
+                        format!("({})({})", include_str!("../tests/fields.js"), json!(step));
+                    let _ = view.evaluate_script_with_callback(&script, move |value| {
+                        send(&sender, Message::TestResult(value == "true"))
+                    });
+                }
                 None
             }
             "probe" if !self.online => {

@@ -1,5 +1,4 @@
-//! Optional user-scoped Windows DPAPI storage. The endpoint and key are sealed together.
-//! Other platforms keep provider settings in process memory only.
+//! Windows user-scoped storage. Assistant credentials and the quick-unlock key are sealed separately.
 #[cfg(windows)]
 mod windows_store {
     use std::{fs, io, path::Path, slice};
@@ -17,7 +16,11 @@ mod windows_store {
     const NAME: &str = "assistant-v1.dpapi";
     const MAX: usize = 24 * 1024;
 
-    fn dpapi(data: &[u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+    pub(crate) fn dpapi(
+        data: &[u8],
+        protect: bool,
+        wallet: bool,
+    ) -> io::Result<Zeroizing<Vec<u8>>> {
         if data.is_empty() || data.len() > MAX {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -26,14 +29,24 @@ mod windows_store {
             pbData: data.as_ptr().cast_mut(),
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
+        let domain = b"Vela Browser Autofill v1";
+        let entropy = CRYPT_INTEGER_BLOB {
+            cbData: domain.len() as u32,
+            pbData: domain.as_ptr().cast_mut(),
+        };
+        let extra = wallet.then_some(std::ptr::from_ref(&entropy));
         // CryptProtectData is called without CRYPTPROTECT_LOCAL_MACHINE. Only the
         // current Windows user can normally open this blob. No UI on worker errors.
         unsafe {
             let result = if protect {
                 CryptProtectData(
                     &input,
-                    w!("Vela Assistant v1"),
-                    None,
+                    if wallet {
+                        w!("Vela Wallet v1")
+                    } else {
+                        w!("Vela Assistant v1")
+                    },
+                    extra,
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -43,7 +56,7 @@ mod windows_store {
                 CryptUnprotectData(
                     &input,
                     None,
-                    None,
+                    extra,
                     None,
                     None,
                     CRYPTPROTECT_UI_FORBIDDEN,
@@ -66,10 +79,10 @@ mod windows_store {
         if fs::metadata(&path)?.len() > MAX as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        dpapi(&fs::read(path)?, false)
+        dpapi(&fs::read(path)?, false, false)
     }
     pub fn save(root: &Path, data: &[u8]) -> io::Result<()> {
-        let encrypted = dpapi(data, true)?;
+        let encrypted = dpapi(data, true, false)?;
         let temp = root.join(format!("assistant-{}.tmp", std::process::id()));
         fs::write(&temp, encrypted.as_slice())?;
         fs::rename(temp, root.join(NAME))
@@ -101,5 +114,7 @@ mod windows_store {
         }
     }
 }
+#[cfg(windows)]
+pub(crate) use windows_store::dpapi;
 #[cfg(windows)]
 pub use windows_store::{clear, load, save};

@@ -615,6 +615,7 @@
   border-radius: 10px;
   gap: 5px;
 }
+.ai-tools .tool.ai-available {color:var(--accent);}
 .ai-tools [aria-pressed='true'] {
   background: var(--selected);
   color: var(--accent);

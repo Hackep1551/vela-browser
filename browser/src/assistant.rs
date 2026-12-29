@@ -157,7 +157,7 @@ impl fmt::Debug for Event {
     }
 }
 pub struct Assistant {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     root: PathBuf,
     connection: Option<Connection>,
     remembered: bool,
@@ -167,19 +167,19 @@ pub struct Assistant {
 }
 impl Assistant {
     pub fn new(root: PathBuf, testing: bool) -> Self {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         let connection = crate::secrets::load(&root).ok().and_then(|v| {
             let mut config = serde_json::from_slice::<Connection>(&v).ok()?;
             config.validate(None, testing).ok()?;
             Some(config)
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         let connection: Option<Connection> = {
             let _ = root;
             None
         };
         Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "android"))]
             root,
             remembered: connection.is_some(),
             connection,
@@ -190,11 +190,11 @@ impl Assistant {
     }
     pub fn status(&self) -> Value {
         json!({"kind":"aiStatus","connection":self.connection.as_ref().map(Connection::public),
-          "canRemember":cfg!(windows),"remembered":self.remembered})
+          "canRemember":cfg!(any(windows,target_os="android")),"remembered":self.remembered})
     }
     fn configure(&mut self, mut config: Connection, remember: bool) -> Answer<()> {
         config.validate(self.connection.as_ref(), self.testing)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         if remember {
             let raw = zeroize::Zeroizing::new(serde_json::to_vec(&config).map_err(|_| FAILED)?);
             crate::secrets::save(&self.root, &raw)
@@ -203,7 +203,7 @@ impl Assistant {
             crate::secrets::clear(&self.root)
                 .map_err(|_| "Не удалось удалить сохранённое подключение.")?;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         if remember {
             return Err("На этом устройстве ключ доступен только до выхода из Vela.");
         }
@@ -235,7 +235,7 @@ impl Assistant {
             }
             Request::Disconnect {} => {
                 self.cancel();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "android"))]
                 if crate::secrets::clear(&self.root).is_err() {
                     return err("Не удалось удалить сохранённое подключение.");
                 }
@@ -406,11 +406,67 @@ fn status_message(code: StatusCode) -> &'static str {
         402 => "Проверьте баланс у провайдера.",
         404 => "Адрес API или модель не найдены. Проверьте настройки.",
         429 => "Достигнут лимит провайдера. Попробуйте позже или проверьте тариф.",
-        400 | 422 => "Модель отклонила запрос. Проверьте её имя и поддержку инструментов.",
+        400 => {
+            "API отклонил формат запроса (HTTP 400). Начните новый чат или проверьте параметры подключения."
+        }
+        422 => {
+            "API не смог обработать параметры запроса (HTTP 422). Проверьте совместимость модели и формата сообщений."
+        }
         300..400 => "Перенаправление заблокировано. Укажите конечный адрес API.",
         500..600 => "Провайдер временно недоступен. Попробуйте позже.",
         _ => "Провайдер не принял запрос.",
     }
+}
+// Only translate known, structured errors. A vendor can echo the prompt or
+// credentials in the response body, so never render or log its message.
+fn api_reason(code: StatusCode, data: &[u8]) -> &'static str {
+    let Ok(body) = serde_json::from_slice::<Value>(data) else {
+        return status_message(code);
+    };
+    let error = &body["error"];
+    let reason = error["code"].as_str().unwrap_or_default();
+    let param = error["param"]
+        .as_str()
+        .unwrap_or_default()
+        .split(['.', '['])
+        .next()
+        .unwrap_or_default();
+    match (reason, param) {
+        ("context_length_exceeded", _) => "Превышено окно контекста модели. Начните новый чат.",
+        ("model_not_found", _) | (_, "model") => {
+            "API отклонил выбранную модель. Обновите список моделей у провайдера."
+        }
+        ("insufficient_quota", _) => {
+            "У провайдера закончилась квота. Проверьте тариф и лимиты API."
+        }
+        ("invalid_function_parameters" | "invalid_tool_parameters", _) => {
+            "API отклонил схему команды браузера. Попробуйте другую модель с вызовом функций."
+        }
+        (_, "tools" | "tool_choice" | "parallel_tool_calls") => {
+            "API отклонил параметры инструментов. Для управления браузером выберите модель с вызовом функций."
+        }
+        (_, "messages" | "input") => {
+            "API отклонил формат истории сообщений. Начните новый чат и повторите запрос."
+        }
+        (_, "stream") => {
+            "Провайдер отклонил потоковую выдачу ответа. Проверьте поддержку streaming у выбранной модели."
+        }
+        _ => status_message(code),
+    }
+}
+async fn provider_error(response: &mut reqwest::Response) -> &'static str {
+    let code = response.status();
+    if !matches!(code.as_u16(), 400 | 404 | 422 | 429) {
+        return status_message(code);
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 16 * 1024 {
+            return status_message(code);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    api_reason(code, &bytes)
 }
 fn transport_error(e: reqwest::Error) -> &'static str {
     if e.is_timeout() {
@@ -549,7 +605,7 @@ async fn models(c: &Connection) -> Answer<Value> {
     }
     let mut response = req.send().await.map_err(transport_error)?;
     if !response.status().is_success() {
-        return Err(status_message(response.status()));
+        return Err(provider_error(&mut response).await);
     }
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
@@ -585,6 +641,9 @@ async fn complete(
     let mut body = json!({"model":c.model,"messages":messages,"stream":true});
     if tools {
         body["tools"] = tools_schema();
+        if c.provider == "openai" {
+            body["parallel_tool_calls"] = json!(false);
+        }
     }
     let mut req = client.post(url).json(&body);
     if !c.key.is_empty() {
@@ -592,7 +651,7 @@ async fn complete(
     }
     let mut response = req.send().await.map_err(transport_error)?;
     if !response.status().is_success() {
-        return Err(status_message(response.status()));
+        return Err(provider_error(&mut response).await);
     }
     let streaming = response
         .headers()
@@ -664,6 +723,21 @@ async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_do_not_echo_provider_input() {
+        let status = StatusCode::BAD_REQUEST;
+        let tool = api_reason(
+            status,
+            br#"{"error":{"param":"tools[0].function","message":"private value"}}"#,
+        );
+        assert!(tool.contains("инструмент") && !tool.contains("private value"));
+        assert!(
+            api_reason(status, br#"{"error":{"code":"context_length_exceeded"}}"#)
+                .contains("контекста")
+        );
+        assert!(api_reason(status, b"private value").contains("400"));
+        assert!(!api_reason(status, br#"{"error":{"param":"private value"}}"#).contains("private"));
+    }
     fn config(base: &str) -> Connection {
         Connection {
             provider: "custom".into(),

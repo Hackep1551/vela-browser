@@ -1,0 +1,405 @@
+//! Rust session for Vela Android. Only the packaged shell submits typed commands.
+//! Guest WebViews have no bridge. Script results use single-use callbacks.
+#[path = "../../../browser/src/assistant.rs"]
+mod assistant;
+mod browser;
+#[path = "../../../browser/src/forms.rs"]
+mod forms;
+#[path = "../../../browser/src/guide.rs"]
+mod guide;
+#[path = "../../../browser/src/protocol.rs"]
+mod protocol;
+#[path = "platform.rs"]
+mod secrets;
+#[path = "../../../browser/src/updates.rs"]
+mod updates;
+#[path = "../../../browser/src/vault_store.rs"]
+mod vault_store;
+#[path = "../../../browser/src/wallet/mod.rs"]
+mod wallet;
+
+use browser::{Message, Tx};
+use jni::{
+    JNIEnv,
+    objects::{JObject, JString},
+    sys::{jboolean, jint, jlong, jstring},
+};
+use protocol::{Command, Id, Layout, VERSION, web_url};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+type Callback = Box<dyn FnOnce(String) + Send>;
+struct Job {
+    script: Zeroizing<String>,
+    callback: Option<Callback>,
+}
+pub struct WebView {
+    at: String,
+    id: Id,
+    key: u64,
+    pending: RefCell<Vec<Job>>,
+}
+impl WebView {
+    fn url(&self) -> Result<String, ()> {
+        web_url(&self.at).ok_or(())
+    }
+    fn evaluate_script(&self, script: &str) -> Result<(), ()> {
+        self.pending.borrow_mut().push(Job {
+            script: Zeroizing::new(script.to_owned()),
+            callback: None,
+        });
+        Ok(())
+    }
+    fn evaluate_script_with_callback(
+        &self,
+        script: &str,
+        callback: impl FnOnce(String) + Send + 'static,
+    ) -> Result<(), ()> {
+        self.pending.borrow_mut().push(Job {
+            script: Zeroizing::new(script.to_owned()),
+            callback: Some(Box::new(callback)),
+        });
+        Ok(())
+    }
+    fn page(&self, layout: &Layout) -> Option<guide::Page<'_>> {
+        if self.id == 0
+            || self.key == 0
+            || self.at.is_empty()
+            || layout.id != Some(self.id)
+            || layout.private
+            || layout.covered
+            || !layout.masks.is_empty()
+        {
+            return None;
+        }
+        Some(guide::Page {
+            id: self.id,
+            key: self.key,
+            view: self,
+        })
+    }
+}
+struct Session {
+    tx: Tx,
+    inbox: Receiver<Message>,
+    assistant: assistant::Assistant,
+    wallet: wallet::Wallet,
+    forms: forms::Forms,
+    guide: guide::Driver,
+    layout: Layout,
+    serial: u64,
+    callbacks: HashMap<u64, (Instant, Callback)>,
+    updates: bool,
+    foreground: bool,
+    startup: Option<String>,
+    out: Vec<Value>,
+    testing: bool,
+}
+impl Session {
+    fn new(
+        peer: std::sync::Arc<secrets::Peer>,
+        root: PathBuf,
+        startup: Option<String>,
+        testing: bool,
+    ) -> Self {
+        let (pipe, inbox) = mpsc::channel();
+        let tx = Tx { pipe, peer };
+        Self {
+            wallet: wallet::Wallet::new(&root, false, tx.clone()),
+            assistant: assistant::Assistant::new(root, testing),
+            forms: forms::Forms::new(testing),
+            guide: guide::Driver::default(),
+            layout: Layout::default(),
+            tx,
+            inbox,
+            serial: 0,
+            callbacks: HashMap::new(),
+            updates: false,
+            foreground: true,
+            startup,
+            out: Vec::new(),
+            testing,
+        }
+    }
+    fn emit(&mut self, value: Option<Value>) {
+        if let Some(msg) = value {
+            self.out.push(json!({"channel":"ui","message":msg}))
+        }
+    }
+    fn reset(&mut self, nav: bool) {
+        let reply = self.forms.reset();
+        self.emit(reply);
+        let reply = self.guide.reset(None, nav);
+        self.emit(reply);
+        self.callbacks.clear();
+    }
+    fn lock(&mut self) {
+        self.reset(false);
+        self.assistant.cancel();
+        self.wallet.enqueue(wallet::Task::Lock);
+    }
+    fn host_value(&mut self, value: Value) -> Option<Value> {
+        self.out.push(json!({"channel":"host","command":value}));
+        None
+    }
+    fn host(&mut self, data: &str) {
+        if let Ok(value) = serde_json::from_str::<Value>(data) {
+            self.out.push(json!({"channel":"host","command":value}));
+        }
+    }
+    fn command(&mut self, raw: &str, view: &WebView) {
+        let Some(command) = protocol::parse(raw) else {
+            return;
+        };
+        let private = self.layout.private || !self.foreground;
+        let page = view.page(&self.layout);
+        let reply = match command {
+            Command::Ready {} => {
+                let url = self.startup.take();
+                self.emit(Some(
+                    json!({"kind":"ready","android":true,"windows":false,"version":VERSION,
+                    "url":url,"testing":self.testing,"tor":false}),
+                ));
+                Some(self.assistant.status())
+            }
+            Command::Show { layout } => {
+                if layout.private && !self.layout.private {
+                    self.lock()
+                } else if layout.id != self.layout.id {
+                    self.reset(false)
+                }
+                self.layout = layout;
+                self.host(raw);
+                None
+            }
+            Command::Open { id, url, private } => {
+                if let Some(url) = web_url(&url) {
+                    self.out.push(json!({"channel":"host","command":{"cmd":"open","id":id,"url":url,"private":private}}));
+                    None
+                } else {
+                    Some(json!({"kind":"error","id":id,"message":"Адрес недоступен"}))
+                }
+            }
+            Command::Settings { passwords, cards } => self.forms.settings(passwords, cards),
+            Command::Assistant { request } => self.assistant.request(*request, &self.tx, private),
+            Command::Guide { request } if !private => self.guide.request(request, page, &self.tx),
+            Command::Form { request } if !private && !self.layout.covered => {
+                self.forms.request(request, page, &self.wallet, &self.tx)
+            }
+            Command::Wallet { call, request } => {
+                if private {
+                    Some(json!({"kind":"wallet","call":call,"error":"Хранилище недоступно."}))
+                } else if !self.wallet.enqueue(wallet::Task::Shell {
+                    call,
+                    request: *request,
+                }) {
+                    Some(json!({"kind":"wallet","call":call,"error":"Хранилище занято."}))
+                } else {
+                    None
+                }
+            }
+            Command::CheckUpdates {} if !private && !self.updates => {
+                self.updates = true;
+                updates::start(&self.tx, self.testing);
+                None
+            }
+            Command::Frame { skin, horizontal } => {
+                self.host_value(json!({"cmd":"frame","skin":skin,"horizontal":horizontal}))
+            }
+            Command::Close { id } => self.host_value(json!({"cmd":"close","id":id})),
+            Command::Navigate { id, action } => {
+                self.host_value(json!({"cmd":"navigate","id":id,"action":action}))
+            }
+            Command::Zoom { id, scale } => {
+                self.host_value(json!({"cmd":"zoom","id":id,"scale":scale}))
+            }
+            Command::Focus {} | Command::Downloads {} | Command::ClearCache {} => {
+                self.host(raw);
+                None
+            }
+            _ => None,
+        };
+        self.emit(reply);
+    }
+    fn receive(&mut self, view: &WebView) {
+        while let Ok(msg) = self.inbox.try_recv() {
+            let private = self.layout.private || !self.foreground;
+            let page = view.page(&self.layout);
+            let result = match msg {
+                Message::Wallet(event) if !private => {
+                    use wallet::Event;
+                    match event {
+                        Event::Reply { call, mut result } => {
+                            result["kind"] = json!("wallet");
+                            result["call"] = json!(call);
+                            Some(result)
+                        }
+                        Event::Locked => Some(json!({"kind":"walletLocked"})),
+                        Event::Saved { message } => {
+                            self.forms.cancel_fill();
+                            Some(json!({"kind":"toast","message":message}))
+                        }
+                        Event::Fill { ticket, item } => {
+                            self.forms.fill(ticket, item, page, &self.tx)
+                        }
+                    }
+                }
+                Message::Assistant(event) if !private => self.assistant.event(event),
+                Message::Guide(event) if !private => self.guide.event(event, page),
+                Message::Form(event) if !private && !self.layout.covered => {
+                    self.forms.event(event, page, &self.wallet)
+                }
+                Message::Release(result) => {
+                    self.updates = false;
+                    Some(json!({"kind":"release","result":result}))
+                }
+                _ => None,
+            };
+            self.emit(result);
+        }
+    }
+    fn transact(&mut self, kind: i32, raw: &str, ticket: u64, view: WebView) -> Zeroizing<String> {
+        match kind {
+            0 => self.command(raw, &view),
+            1 => {
+                if let Some((_, cb)) = self.callbacks.remove(&ticket) {
+                    cb(raw.to_string());
+                }
+            }
+            2 => self.reset(true),
+            3 => {
+                self.foreground = false;
+                self.lock();
+                self.emit(Some(json!({"kind":"aiSuspended"})));
+                self.emit(Some(json!({"kind":"walletLocked"})));
+            }
+            4 => self.foreground = true,
+            _ => {}
+        }
+        self.receive(&view);
+        self.callbacks
+            .retain(|_, (time, _)| time.elapsed() < Duration::from_secs(30));
+        for job in view.pending.into_inner() {
+            self.serial += 1;
+            if let Some(cb) = job.callback {
+                if self.callbacks.len() >= 32 {
+                    cb(String::new());
+                    continue;
+                }
+                self.callbacks.insert(self.serial, (Instant::now(), cb));
+            }
+            self.out.push(
+                json!({"channel":"guest","script":job.script.as_str(),"ticket":self.serial,
+                "id":view.id,"key":view.key,"at":view.at}),
+            );
+        }
+        let result =
+            Zeroizing::new(serde_json::to_string(&self.out).unwrap_or_else(|_| "[]".to_owned()));
+        for mut item in self.out.drain(..) {
+            if let Some(Value::String(script)) = item.get_mut("script") {
+                script.zeroize()
+            }
+            if let Some(Value::String(password)) = item.pointer_mut("/message/data/password") {
+                password.zeroize()
+            }
+        }
+        result
+    }
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+fn string(env: &mut JNIEnv, value: &JString) -> String {
+    env.get_string(value).map(Into::into).unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_start(
+    mut env: JNIEnv,
+    obj: JObject,
+    root: JString,
+    start: JString,
+    testing: jboolean,
+) -> jboolean {
+    let dir = PathBuf::from(string(&mut env, &root));
+    let initial = web_url(&string(&mut env, &start));
+    if !dir.is_absolute() || !dir.is_dir() {
+        return 0;
+    }
+    let Ok(peer) = secrets::Peer::new(&mut env, obj) else {
+        return 0;
+    };
+    let Ok(mut session) = SESSION.lock() else {
+        return 0;
+    };
+    *session = Some(Session::new(peer, dir, initial, testing != 0));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_close(_env: JNIEnv, _obj: JObject) {
+    if let Ok(mut session) = SESSION.lock()
+        && let Some(mut session) = session.take()
+    {
+        session.lock();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_allowed(
+    mut env: JNIEnv,
+    _obj: JObject,
+    address: JString,
+) -> jboolean {
+    u8::from(web_url(&string(&mut env, &address)).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_watch(
+    env: JNIEnv,
+    _obj: JObject,
+    testing: jboolean,
+) -> jstring {
+    env.new_string(forms::watch(testing != 0))
+        .map(JString::into_raw)
+        .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_exchange(
+    mut env: JNIEnv,
+    _obj: JObject,
+    kind: jint,
+    data: JString,
+    ticket: jlong,
+    at: JString,
+    id: jlong,
+    key: jlong,
+) -> jstring {
+    let input = Zeroizing::new(string(&mut env, &data));
+    let view = WebView {
+        at: string(&mut env, &at),
+        id: id as u64,
+        key: key as u64,
+        pending: RefCell::new(vec![]),
+    };
+    let Ok(mut session) = SESSION.lock() else {
+        return std::ptr::null_mut();
+    };
+    let Some(session) = session.as_mut() else {
+        return std::ptr::null_mut();
+    };
+    let json = session.transact(kind, &input, ticket as u64, view);
+    env.new_string(json.as_str())
+        .map(JString::into_raw)
+        .unwrap_or_default()
+}

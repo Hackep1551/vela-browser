@@ -1,0 +1,291 @@
+/* The Android host insets the two WebViews together around system bars and the IME. */
+body.android.android {
+  --bar: 58px;
+  --tabs: 0px;
+  --rail: 0px;
+  --phone-nav: 60px;
+  --dockwidth: 0px;
+  --chat-height: clamp(282px, 52vh, 535px);
+  -webkit-text-size-adjust: 100%;
+}
+.android #shell > :not(.toolbar),
+.android .toolbar > :not(.address, .extras),
+.android .toolbar .extras > :not(.ai-tool, .more),
+.android kbd,
+.android .toolbar .collections {
+  display: none !important;
+}
+.android .toolbar {
+  padding: 7px 8px 7px 12px;
+  gap: 5px;
+  background: var(--cap);
+}
+.android .toolbar .address {
+  height: 43px;
+  gap: 3px;
+  border-radius: 22px;
+  padding: 0 4px;
+}
+.android .toolbar .address input {
+  font-size: 15px;
+}
+.android .toolbar .address .tool {
+  display: inline-flex;
+  width: 35px;
+  height: 37px;
+  padding: 6px;
+}
+.android .toolbar .extras {
+  gap: 0;
+}
+.android .toolbar .extras .tool {
+  display: inline-flex;
+  width: 39px;
+  height: 42px;
+  margin: 0;
+}
+.android .toolbar .extras svg {
+  width: 21px;
+  height: 21px;
+}
+.android #web {
+  left: 0;
+  right: 0;
+  bottom: var(--phone-nav);
+}
+#phone-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 4px;
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 4;
+  height: var(--phone-nav);
+  padding: 0 9px;
+  background: var(--cap);
+  box-shadow: inset 0 1px 0 var(--stroke);
+}
+#phone-bar button {
+  width: 18%;
+  height: 46px;
+  border-radius: 15px;
+  color: var(--ink);
+}
+#phone-bar .phone-new {
+  background: var(--selected);
+  color: var(--accent);
+  width: 49px;
+  height: 40px;
+  border-radius: 16px;
+}
+#phone-bar [data-do='tabs'] span {
+  display: grid;
+  place-items: center;
+  min-width: 21px;
+  height: 21px;
+  padding-inline: 3px;
+  font-weight: 620;
+  font-size: 12px;
+  line-height: 1;
+  border: 1.8px solid currentColor;
+  border-radius: 6px;
+}
+#phone-bar.phone-private {
+  background: #19172b;
+  color: #dfd8fb;
+}
+.android #snack {
+  bottom: calc(var(--phone-nav) + 16px);
+  max-width: calc(100% - 24px);
+}
+.android #drawer {
+  width: min(395px, calc(100% - 16px));
+  max-width: calc(100% - 16px);
+  right: 8px;
+  top: 8px;
+  bottom: 8px;
+  height: calc(100% - 16px);
+  max-height: calc(100% - 16px);
+}
+.android #drawer .option {
+  min-height: 49px;
+}
+.android #drawer .listing .tool {
+  width: 40px;
+  height: 42px;
+}
+.android .w-icon {
+  width: 39px;
+  min-height: 39px;
+}
+.android input,
+.android textarea {
+  font-size: 16px;
+}
+.android .w-field input,
+.android #wallet input:not([type='checkbox']) {
+  font-size: 16px;
+}
+.android .w-check input[type='checkbox'] {
+  height: 20px;
+  width: 20px;
+}
+.android .w-check {
+  padding-block: 4px;
+}
+.android .w-btn {
+  min-height: 41px;
+}
+.android .w-rows .w-choice {
+  padding: 16px 13px;
+}
+.android .w-actions .w-btn {
+  padding: 10px 13px;
+}
+.android #wallet > header {
+  padding: 10px 14px 10px 18px;
+}
+.android #wallet input[type='file'] {
+  display: none;
+}
+.android .toolbar .private-tag {
+  padding: 7px;
+  min-height: 36px;
+}
+.android .suggest button {
+  min-height: 47px;
+}
+.android.ai-open #phone-bar {
+  display: none;
+}
+.android.ai-open .load-line {
+  width: 100%;
+}
+.android.ai-open #assistant {
+  width: 100%;
+  border: 0;
+  top: var(--bar);
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+.android.ai-open:not(.on-home) #assistant {
+  top: auto;
+  height: var(--chat-height);
+  max-height: calc(100% - var(--bar));
+  border-top: 1px solid var(--stroke);
+  box-shadow: 0 -6px 25px #0002;
+}
+.android.ai-open:not(.on-home) #web {
+  bottom: var(--chat-height);
+  right: 0;
+}
+.android.ai-open #assistant .ai-resize {
+  display: none;
+}
+.android #ai-question,
+.android #assistant input:not([type='checkbox']) {
+  font-size: 16px;
+}
+.android.ai-open .ai-button {
+  min-height: 40px;
+}
+.android.on-home.ai-open #web {
+  visibility: hidden;
+}
+.android #frame .home-search input {
+  font-size: 16px;
+}
+.android .start .timebox {
+  text-shadow: 0 2px 20px #0c17343b;
+}
+.android .home-search .enter {
+  width: 39px;
+  min-height: 39px;
+}
+.android #form-offer:not([hidden]) {
+  padding-inline: 9px;
+}
+.android .homebody {
+  padding-top: 36px;
+  padding-bottom: 56px;
+}
+.android .release-visible #phone-bar {
+  z-index: 3;
+}
+/* Keep the style picker after the last group even on tall narrow screens. */
+.android[data-start='sets'] #web.homepage:not(.private) {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.android[data-start='sets'] #web.homepage:not(.private) .homebody {
+  height: auto;
+  flex: 1 0 auto;
+  overflow: visible;
+  padding-bottom: 14px;
+}
+.android[data-start='sets'] .homepage .foot {
+  position: static;
+  flex: none;
+  padding: 7px 14px 12px;
+}
+@media (max-width: 560px) {
+  .android .studio section {
+    margin-top: 18px;
+  }
+  .android .studio .sectionname {
+    margin-bottom: 9px;
+  }
+  .android .studio .sky {
+    height: 92px;
+  }
+}
+@media (max-height: 565px) {
+  body.android.android {
+    --bar: 51px;
+    --phone-nav: 48px;
+    --chat-height: min(305px, 70vh);
+  }
+  .android .toolbar .address {
+    height: 39px;
+  }
+  .android:has(#query:focus, #urlbar:focus) #phone-bar {
+    display: none;
+  }
+  .android:has(#query:focus, #urlbar:focus) #web {
+    bottom: 0;
+  }
+  .android #phone-bar .phone-new {
+    height: 35px;
+  }
+  .android .homebody {
+    padding-top: 26px;
+    padding-bottom: 38px;
+  }
+  .android #ai-scroll {
+    padding-top: 8px;
+  }
+}
+@media (min-width: 700px) {
+  .android #phone-bar {
+    justify-content: center;
+    gap: min(6vw, 56px);
+  }
+  .android #phone-bar button {
+    max-width: 72px;
+  }
+  .android.ai-open:not(.on-home) #assistant {
+    top: var(--bar);
+    height: auto;
+    width: 385px;
+    right: 0;
+    left: auto;
+    border-left: 1px solid var(--stroke);
+  }
+  .android.ai-open:not(.on-home) #web {
+    right: 385px;
+    bottom: 0;
+  }
+}

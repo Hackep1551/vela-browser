@@ -3,11 +3,14 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub type Id = u64;
+#[cfg(not(target_os = "android"))]
 pub const START: &str = "vela://browser/";
 pub const MAX_URL: usize = 16_384;
+#[cfg(not(target_os = "android"))]
 pub const MAX_TABS: usize = 128;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(not(target_os = "android"))]
 pub fn internal(url: &str) -> bool {
     let location = url.split('#').next().unwrap_or_default();
     location == START || (cfg!(windows) && location == "https://vela.browser/")
@@ -30,6 +33,7 @@ pub fn web_url(value: &str) -> Option<String> {
         .then(|| url.into())
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn title(s: &str) -> String {
     s.chars()
         .filter(|c| {
@@ -55,6 +59,7 @@ impl Area {
             && (1..=32768).contains(&self.h)
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn rect(self) -> wry::Rect {
         wry::Rect {
             position: wry::dpi::LogicalPosition::new(self.x, self.y).into(),
@@ -63,7 +68,7 @@ impl Area {
     }
 
     // Choose a visible rectangle for platforms without native window regions.
-    #[cfg(any(not(windows), test))]
+    #[cfg(any(all(not(windows), not(target_os = "android")), test))]
     pub fn avoid(self, cover: Area) -> Self {
         let (right, bottom) = (self.x + self.w, self.y + self.h);
         let (r, b) = (cover.x + cover.w, cover.y + cover.h);
@@ -99,6 +104,8 @@ impl Area {
 
 #[derive(Deserialize, Clone, PartialEq, Default, Debug)]
 pub struct Layout {
+    #[serde(default)]
+    pub covered: bool,
     #[serde(default)]
     pub private: bool,
     pub id: Option<Id>,
@@ -148,12 +155,20 @@ pub enum Command {
     },
     Settings {
         passwords: bool,
+        cards: bool,
+    },
+    Form {
+        request: crate::forms::Request,
     },
     ClearCache {},
     ClearSavedLogins {},
     Downloads {},
     OpenTor {},
     CheckUpdates {},
+    Wallet {
+        call: u64,
+        request: Box<crate::wallet::Request>,
+    },
     Guide {
         request: crate::guide::Request,
     },
@@ -161,12 +176,13 @@ pub enum Command {
         request: Box<crate::assistant::Request>,
     },
     Focus {},
+    #[cfg(not(target_os = "android"))]
     Check {
         step: String,
     },
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Skin {
     North,
@@ -174,7 +190,7 @@ pub enum Skin {
     Orbit,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Navigation {
     Back,

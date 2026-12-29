@@ -110,6 +110,32 @@ try {
     await q('#ai-model').fill('local-model');
     await q('#ai-connect').click();
     await q('#ai-question').waitFor();
+    assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'true');
+    assert.equal(
+      await q('.ai-tools [data-ai=search]').evaluate((el) => el.classList.contains('ai-available')),
+      true
+    );
+    assert.match(await q('#ai-mode-info').innerText(), /Поиск и управление включены/);
+    await q('.ai-tools [data-ai=search]').click();
+    assert.equal(await q('.ai-tools [data-ai=search]').getAttribute('aria-pressed'), 'true');
+    await q('[data-ai=noSearch]').click();
+    assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'true');
+    await q('[data-ai="tools"]').click();
+    await q('#ai-question').fill('Зайди на ютуб и включи ролик');
+    assert.match(await q('#ai-mode-info').innerText(), /Инструменты/);
+    await q('[data-ai="new"]').click();
+    assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'false');
+    if (skin === 'north') {
+      await page.reload();
+      await page.keyboard.press('Control+Shift+A');
+      await q('#ai-provider').selectOption('custom');
+      await q('#ai-base').fill('http://localhost:11434/v1');
+      await q('#ai-model').fill('local-model');
+      await q('#ai-connect').click();
+      await q('#ai-question').waitFor();
+      assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'false');
+    }
+    await q('[data-ai="tools"]').click();
     await snap(skin + '-chat');
     for (const [width, height] of [
       [1280, 720],
@@ -130,6 +156,8 @@ try {
     await q('#ai-question').press('Enter');
     await q('.ai-reply .ai-source').waitFor({ state: 'attached' });
     assert.equal(await q('#ai-log img').count(), 0);
+    await page.evaluate(() => window.__vela({ kind: 'aiSuspended' }));
+    assert.match(await q('#ai-log').innerText(), /Диалог/);
     await page.setViewportSize({ width: 1440, height: 900 });
     await q('[data-ai="close"]').click();
     await q('#assistant').waitFor({ state: 'hidden' });

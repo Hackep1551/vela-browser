@@ -96,7 +96,11 @@ export function tools() {
     p = current(),
     home = p.id === 'home',
     priv = privateMode(),
-    topbar = s.layout === 'top';
+    topbar = s.layout === 'top',
+    refreshButton =
+      t.loading && !home
+        ? btn('stop', 'X', 'Остановить', 'refresh', 18)
+        : btn('reload', 'RotateCw', 'Обновить', 'refresh', 16);
   return `<header class="toolbar" aria-label="Навигация">
  ${topbar ? '' : logo() + btn('mobile', 'PanelLeft', 'Показать вкладки', 'mobilebtn')}
  <div class="travel">
@@ -104,17 +108,18 @@ export function tools() {
  <span class="bar-sep"></span>
  ${btn('back', 'ArrowLeft', 'Назад', '', 18, t.idx === 0 ? 'disabled' : '')}
  ${btn('forward', 'ArrowRight', 'Вперёд', 'next', 18, !(t.idx === 0 ? t.stack.length > 1 : t.forward) ? 'disabled' : '')}
- ${t.loading && !home ? btn('stop', 'X', 'Остановить', 'refresh', 18) : btn('reload', 'RotateCw', 'Обновить', 'refresh', 16)}
+ ${s.android ? '' : refreshButton}
  ${!home ? btn('home', 'House', 'На стартовую', 'go-home', 17) : ''}
  </div>
  <div class="address">
  ${btn('info', priv ? 'EyeOff' : home ? 'SlidersHorizontal' : p.url.startsWith('http:') ? 'TriangleAlert' : 'Info', 'Сведения о странице', 'urlinfo', 15)}
  <input autocomplete="off" autocapitalize="off" spellcheck="false" id="urlbar" value="${esc(home && priv ? 'vela://private' : p.url)}" aria-label="Адресная строка" maxlength="16384">
+ ${s.android && !home ? refreshButton : ''}
  ${priv ? `<button data-do="privacy" class="private-tag">Приватно</button>` : home ? btn('bookmarks', 'Star', 'Закладки', '', 16) : btn('bookmark', 'Star', isBookmarked() ? 'Убрать из закладок' : 'Добавить в закладки', isBookmarked() ? 'lit' : '', 16)}
  </div>
  ${!home && t.zoom && t.zoom !== 1 ? `<button class="zoom-tag" data-do="actual" title="Вернуть масштаб 100%">${Math.round(t.zoom * 100)}%</button>` : ''}
  <div class="extras">
- ${!priv ? btn('assistant', 'Sparkles', 'Помощник Vela AI · ' + mod + ' ⇧ A', 'ai-tool', 19, 'aria-controls="assistant" aria-expanded="false"') : ''}
+ ${!priv ? btn('assistant', 'Sparkles', s.android ? 'Помощник Vela AI' : 'Помощник Vela AI · ' + mod + ' ⇧ A', 'ai-tool', 19, 'aria-controls="assistant" aria-expanded="false"') : ''}
  ${btn('privacy', priv ? 'EyeOff' : 'Shield', 'Приватность', 'shield', 20)}
  ${btn('downloads', 'ArrowDownToLine', 'Загрузки', 'top-download', 18)}
  ${topbar ? '' : collections()}
@@ -177,7 +182,7 @@ function themeButton() {
   return `<button class="theme-pick" data-do="themes" title="Готовые стили">${icon(t.icon, 17)}<span>${t.title}</span>${icon('ChevronDown', 14)}</button>`;
 }
 const footer = () =>
-  `<div class="foot">${themeButton()}${btn('appearance', 'SlidersHorizontal', 'Оформление · F2', 'tune', 18)}</div>`;
+  `<div class="foot">${themeButton()}${btn('appearance', 'SlidersHorizontal', s.android ? 'Оформление' : 'Оформление · F2', 'tune', 18)}</div>`;
 function homePage() {
   if (s.start === 'sets')
     return `<div class="orbithead">${hour()}</div><div class="homebody">${studio()}</div>${footer()}`;

@@ -4,6 +4,7 @@ mod assistant;
 mod browser;
 mod checks;
 mod engine;
+mod forms;
 mod guide;
 #[cfg(target_os = "linux")]
 mod linux_host;
@@ -15,6 +16,8 @@ mod secrets;
 mod shortcuts;
 mod tor;
 mod updates;
+mod vault_store;
+mod wallet;
 #[cfg(windows)]
 mod windows_host;
 

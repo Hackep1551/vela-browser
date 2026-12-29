@@ -34,7 +34,7 @@ const titles = {
   settings: 'Настройки',
   spaces: 'Пространства',
   privacy: 'Приватность',
-  passwords: 'Пароли',
+  passwords: 'Пароли и карты',
   cache: 'Данные и кэш',
   downloads: 'Загрузки',
   history: 'История',
@@ -46,7 +46,7 @@ const titles = {
   tabs: 'Открытые вкладки',
   info: 'Сведения о странице',
   help: 'О браузере',
-  forgetLogins: 'Удалить пароли?',
+  forgetLogins: 'Удалить пароли WebView2?',
 };
 export const note = (t) => `<p class="notice">${t}</p>`;
 const tag = (t) => `<span class="tag">${t}</span>`;
@@ -61,23 +61,57 @@ const primary = (cmd, txt, sym = '') =>
   `<button class="primary" data-do="${cmd}">${sym ? icon(sym, 17) : ''}${txt}</button>`;
 const secondary = (cmd, txt) => `<button class="second" data-do="${cmd}">${txt}</button>`;
 const empty = (ico, text) => `<div class="empty">${icon(ico, 28)}<p>${text}</p></div>`;
+function pageRow(p, i, cmd, remove) {
+  return `<div class="listing"><button class="option" data-do="${cmd}:${i}">${fav(p.id, 19)}
+ <span>${esc(cmd === 'fast' ? p.name || sites[p.id]?.[0] || p.title : p.title)}<small>${esc(p.url.replace(/^https?:\/\//, ''))}</small></span>${p.time ? `<time>${esc(p.time)}</time>` : ''}</button>${btn(remove + ':' + i, 'X', 'Удалить «' + p.title + '»', '', 15)}</div>`;
+}
 function pageList(list, cmd, remove) {
-  return list
-    .map(
-      (p, i) => `<div class="listing"><button class="option" data-do="${cmd}:${i}">${fav(p.id, 19)}
- <span>${esc(cmd === 'fast' ? p.name || sites[p.id]?.[0] || p.title : p.title)}<small>${esc(p.url.replace(/^https?:\/\//, ''))}</small></span>${p.time ? `<time>${esc(p.time)}</time>` : ''}</button>${btn(remove + ':' + i, 'X', 'Удалить «' + p.title + '»', '', 15)}</div>`
-    )
+  return list.map((p, i) => pageRow(p, i, cmd, remove)).join('');
+}
+
+const pageSize = 80;
+export function libraryResults(kind, filter = '', page = 0) {
+  const text = filter.trim().toLowerCase();
+  const saved = kind === 'bookmarks',
+    items = saved ? s.bookmarks : s.history;
+  const indices = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!text || item.title.toLowerCase().includes(text) || item.url.toLowerCase().includes(text))
+      indices.push(i);
+  }
+  if (!indices.length) return empty('Search', 'Ничего не найдено');
+  const offset = Math.min(page, Math.floor((indices.length - 1) / pageSize)) * pageSize;
+  const batch = indices.slice(offset, offset + pageSize);
+  const html = batch
+    .map((i) => pageRow(items[i], i, saved ? 'saved' : 'visit', saved ? 'delsaved' : 'delhistory'))
     .join('');
+  if (indices.length <= pageSize) return html;
+  const prev = Math.max(0, offset / pageSize - 1),
+    next = offset / pageSize + 1;
+  return (
+    `<div class="library-nav">${btn('pageList:' + prev, 'ChevronLeft', 'Назад', '', 17, offset ? '' : 'disabled')}
+    <span>${offset + 1}–${offset + batch.length} из ${indices.length}</span>
+    ${btn('pageList:' + next, 'ChevronRight', 'Дальше', '', 17, offset + batch.length < indices.length ? '' : 'disabled')}</div>` +
+    html
+  );
+}
+function library(kind) {
+  const placeholder = kind === 'bookmarks' ? 'Поиск по закладкам' : 'Поиск в истории';
+  return (
+    (s[kind].length >= 10
+      ? `<div class="library-search">${icon('Search', 16)}<input id="library-filter" type="search" autocomplete="off" maxlength="300" placeholder="${placeholder}" aria-label="${placeholder}"></div>`
+      : '') + `<div id="library-results" data-kind="${kind}">${libraryResults(kind)}</div>`
+  );
 }
 const matchesTheme = (id) => id === s.theme && isPreset();
 function personalButton() {
   if (!s.personal || !isPreset()) return '';
   const { theme, layout, start, tint } = parseStyle(s.personal.id);
-  const summary = [
-    themes[theme].title,
-    layout === 'mini' ? 'Только значки' : 'Вкладки ' + layouts[layout][0].toLowerCase(),
-    starts[start][0],
-  ];
+  const summary = [themes[theme].title];
+  if (!s.android)
+    summary.push(layout === 'mini' ? 'Только значки' : 'Вкладки ' + layouts[layout][0].toLowerCase());
+  summary.push(starts[start][0]);
   if (tint !== 'auto') summary.push(tints[tint]);
   return `<button class="personal" data-do="personal"><span class="wallimage ${theme}"></span>
  <span>Мой стиль<small>${summary.join(' · ')}</small></span>${icon('ArrowRight', 17)}</button>`;
@@ -115,7 +149,7 @@ function customizer() {
     `<div class="design-box">
  <section class="design-section"><h3>Обои</h3><div class="design-row" role="group" aria-label="Обои">${tiles}</div></section>
  <div class="tints" role="group" aria-label="Цвет окна"><h3>Цвет окна</h3>${colors}</div>
- ${styleOptions('layout', layouts, s.layout, 'Вкладки')}
+ ${s.android ? '' : styleOptions('layout', layouts, s.layout, 'Вкладки')}
  ${styleOptions('start', starts, s.start, 'Новая вкладка')}
  </div>` +
     hr +
@@ -146,8 +180,8 @@ export function modal(type, param) {
         `<div class="choices">${Object.entries(themes)
           .map(
             ([id, t]) => `<button data-do="theme:${id}" class="choice" aria-pressed="${matchesTheme(id)}">
- <img alt="${t.title}" src="${LIB.thumbs[id]}">
- <div><b>${t.title}${matchesTheme(id) ? icon('CircleCheck', 18) : ''}</b><p>${t.copy}</p></div>
+ <img alt="" src="${LIB.thumbs[id]}">
+ <div><b>${t.title}${matchesTheme(id) ? icon('CircleCheck', 18) : ''}</b><p>${s.android ? t.phoneCopy : t.copy}</p></div>
  </button>`
           )
           .join('')}</div>` +
@@ -208,11 +242,11 @@ function browserPanel(type) {
     t = active(),
     home = p.id === 'home',
     secret = privateMode();
-  const key = (text) => '<kbd>' + text + '</kbd>';
+  const key = (text) => (s.android ? '' : '<kbd>' + text + '</kbd>');
   const history = () =>
     s.history.length
       ? `<div class="list-head"><h3>Недавние страницы</h3><button class="text-link" data-do="wipe">Очистить</button></div>` +
-        pageList(s.history, 'visit', 'delhistory')
+        library('history')
       : empty('History', 'Пока нет посещений');
   switch (type) {
     case 'tabs':
@@ -226,6 +260,7 @@ function browserPanel(type) {
           .join('') +
         hr +
         link('new', 'Plus', 'Новая вкладка') +
+        (s.android ? link('private', 'EyeOff', 'Приватная вкладка') : '') +
         (s.closed.length ? link('restore', 'Undo2', 'Вернуть закрытую вкладку') : '')
       );
     case 'spaces':
@@ -288,15 +323,21 @@ function browserPanel(type) {
           'appearance',
           'SlidersHorizontal',
           'Оформление',
-          themes[s.theme].title + ' · ' + layouts[s.layout][0]
+          themes[s.theme].title + ' · ' + (s.android ? starts[s.start][0] : layouts[s.layout][0])
         ) +
         link('engine', 'Search', 'Поисковая система', engines[s.settings.engine][0]) +
         (secret ? '' : link('aiSettings', 'Sparkles', 'Vela AI', 'Провайдер, модель и ключ')) +
         link('privacy', 'Shield', 'Приватность') +
-        (s.windows
-          ? link('passwords', 'KeyRound', 'Пароли и автозаполнение') +
-            link('cache', 'Database', 'Данные и кэш')
-          : '') +
+        (secret
+          ? ''
+          : link('passwords', 'KeyRound', 'Пароли и карты') +
+            link(
+              'importData',
+              'Upload',
+              'Перенос данных',
+              s.android ? 'Из экспортированного файла' : 'Из другого браузера или файла'
+            )) +
+        (s.windows || s.android ? link('cache', 'Database', 'Данные и кэш') : '') +
         hr +
         toggle(
           'restoreSession',
@@ -325,41 +366,45 @@ function browserPanel(type) {
           : secondary('getTor', 'Сайт Tor Project · обычное соединение')) +
         '</div>' +
         hr +
-        (s.windows ? link('passwords', 'KeyRound', 'Пароли и автозаполнение') : '') +
-        (s.windows ? link('cache', 'Database', 'Данные и кэш') : '') +
+        (secret ? '' : link('passwords', 'KeyRound', 'Пароли и карты')) +
+        (s.windows || s.android ? link('cache', 'Database', 'Данные и кэш') : '') +
         link('history', 'History', 'История Vela')
       );
     case 'passwords':
+      if (secret) return note('В приватной вкладке хранилище отключено.');
       return (
-        toggle('savePasswords', 'Предлагать сохранять пароли', 'Спрашивать после входа или смены пароля') +
-        note(
-          'При следующем входе на знакомый сайт WebView2 подставит логин и пароль или предложит выбрать аккаунт. Данные хранятся в профиле Vela на этом компьютере.'
-        ) +
+        link('walletLogins', 'KeyRound', 'Сохранённые пароли', 'Просмотр, добавление и удаление') +
+        link('walletCards', 'CreditCard', 'Банковские карты', 'Номер и срок действия без CVC и PIN') +
+        link('importData', 'Upload', 'Перенос данных') +
         hr +
+        toggle('savePasswords', 'Предлагать сохранять пароли', 'И подставлять их по вашему выбору') +
+        toggle('saveCards', 'Предлагать сохранять карты', 'И подставлять их по вашему выбору') +
         note(
-          'Отключение предложений не удаляет пароли. Ранее сохранённые данные могут по-прежнему подставляться. В приватных вкладках сохранение отключено.'
+          'Подсказки появляются при вводе на HTTPS‑сайтах. Каждую запись нужно подтвердить. Отключение подсказок сохраняет ваши данные.'
         ) +
         note(
-          'Доступность зависит от версии WebView2 и политик Windows. Помощник Vela не получает пароли из менеджера.'
+          'Vela шифрует пароли и карты на этом устройстве. Для просмотра пароля понадобится мастер-пароль.'
         ) +
-        hr +
-        link(
-          'forgetLogins',
-          'Trash2',
-          'Удалить сохранённые пароли…',
-          'Только профиль Vela на этом компьютере'
-        )
+        (s.windows
+          ? hr +
+            link(
+              'forgetLogins',
+              'Trash2',
+              'Удалить старые пароли WebView2…',
+              'Отдельное хранилище прежних версий Vela'
+            )
+          : '')
       );
     case 'forgetLogins':
       return (
         note(
-          'WebView2 удалит все сохранённые логины и пароли обычных вкладок Vela. Отменить это действие нельзя. Данные сайтов и ключ Vela AI останутся.'
+          'WebView2 удалит старые логины и пароли профиля Vela. Отменить это действие нельзя. Новое хранилище Vela, карты и ключ Vela AI останутся.'
         ) +
         primary('prevpanel', 'Отмена') +
         '<button class="second forget-logins" data-do="eraseLogins" ' +
         (s.erasing ? 'disabled' : '') +
         '>' +
-        (s.erasing ? 'Удаление…' : 'Удалить все пароли Vela') +
+        (s.erasing ? 'Удаление…' : 'Удалить пароли WebView2') +
         '</button>'
       );
     case 'cache':
@@ -382,10 +427,15 @@ function browserPanel(type) {
             ) + hr
           : '') +
         (s.bookmarks.length
-          ? pageList(s.bookmarks, 'saved', 'delsaved')
+          ? library('bookmarks')
           : empty('Bookmark', 'Нажмите на звезду в адресной строке сайта, чтобы сохранить закладку.'))
       );
     case 'downloads':
+      if (s.android)
+        return (
+          note('Загрузками управляет Android. Перед скачиванием Vela запрашивает подтверждение.') +
+          primary('engineDownloads', 'Открыть загрузки', 'ArrowDownToLine')
+        );
       return (
         (s.downloads.length
           ? s.downloads
@@ -428,27 +478,31 @@ function browserPanel(type) {
       );
     case 'help':
       return (
-        `<div class="profile">${mark(34)}<span>Vela ${esc(s.version || '')}<small>Rust · ${s.windows ? 'WebView2' : 'WebKit'}</small></span></div>` +
+        `<div class="profile">${mark(34)}<span>Vela ${esc(s.version || '')}<small>Rust · ${s.android ? 'Android System WebView' : s.windows ? 'WebView2' : 'WebKit'}</small></span></div>` +
         note(
           'Вкладки, личные наборы и оформление хранятся на этом устройстве. Синхронизация не подключена.'
         ) +
         updatesPanel() +
         hr +
         link('themes', 'GalleryHorizontalEnd', 'Готовые стили') +
-        `<h3>Клавиатура</h3>` +
-        [
-          ['Адрес', mod + ' L'],
-          ['Новая вкладка', mod + ' T'],
-          ['Закрыть вкладку', mod + ' W'],
-          ['Соседняя вкладка', 'Ctrl Tab'],
-          ['Восстановить', mod + ' ⇧ T'],
-          ['Обновить', mod + ' R'],
-          ['Закладка', mod + ' D'],
-          ['Помощник Vela AI', mod + ' ⇧ A'],
-          ['Оформление', 'F2'],
-        ]
-          .map(([text, k]) => `<div class="keyline">${text}${key(k)}</div>`)
-          .join('')
+        (s.android
+          ? note(
+              'Кнопка с числом внизу открывает список вкладок. Системная кнопка «Назад» закрывает панель или возвращает на предыдущую страницу.'
+            )
+          : `<h3>Клавиатура</h3>` +
+            [
+              ['Адрес', mod + ' L'],
+              ['Новая вкладка', mod + ' T'],
+              ['Закрыть вкладку', mod + ' W'],
+              ['Соседняя вкладка', 'Ctrl Tab'],
+              ['Восстановить', mod + ' ⇧ T'],
+              ['Обновить', mod + ' R'],
+              ['Закладка', mod + ' D'],
+              ['Помощник Vela AI', mod + ' ⇧ A'],
+              ['Оформление', 'F2'],
+            ]
+              .map(([text, k]) => `<div class="keyline">${text}${key(k)}</div>`)
+              .join(''))
       );
     case 'collections':
       return (

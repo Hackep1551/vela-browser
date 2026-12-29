@@ -1,6 +1,6 @@
 import { $, esc, icon } from './kit.js';
 import { calm, animate } from './motion.js';
-import { active, current, privateMode } from './model.js';
+import { active, current, privateMode, state as s } from './model.js';
 import { frame, setup, approval, formatReply } from './assistant-render.js';
 import {
   providers,
@@ -43,8 +43,11 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     remembered = false,
     visible = false,
     editing = false,
-    tools = false,
+    tools = true,
     search = false;
+  try {
+    tools = localStorage.getItem('vela-tools-enabled') !== 'false';
+  } catch {}
   let serial = 0,
     listing = 0,
     operation = null,
@@ -63,7 +66,7 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     !active().error &&
     !active().loading &&
     !privateMode() &&
-    !expanded;
+    (!expanded || s.android);
   const samePage = (ref) => ref && hasPage() && ref.id === active().uid && ref.at === currentUrl();
   const ref = () => ({ id: active().uid, at: currentUrl() });
   const counter = () => ++serial;
@@ -81,7 +84,7 @@ export function createAssistant({ send, schedule, toast, open, back }) {
   function adjust() {
     const rail = $('#web').offsetLeft;
     const max = Math.min(620, innerWidth - rail - 305);
-    expanded = max < 322;
+    expanded = max < 322 || s.android;
     const px = expanded
       ? innerWidth
       : Math.max(322, Math.min(max, width || Math.max(363, Math.min(401, Math.round(innerWidth * 0.29)))));
@@ -155,7 +158,15 @@ export function createAssistant({ send, schedule, toast, open, back }) {
       ? 'Прочитать фрагмент активной страницы'
       : 'Сначала откройте сайт в обычной вкладке';
     for (const key of ['tools', 'search']) find('.ai-tools [data-ai="' + key + '"]').disabled = busy;
-    find('.ai-tools [data-ai="search"]').setAttribute('aria-pressed', String(search));
+    const globe = find('.ai-tools [data-ai="search"]');
+    globe.setAttribute('aria-pressed', String(search));
+    globe.classList.toggle('ai-available', tools && !search);
+    globe.title = search
+      ? 'Вернуться к чату'
+      : tools
+        ? 'Поиск доступен помощнику. Нажмите для прямого поиска.'
+        : 'Выбрать поисковую систему';
+    globe.setAttribute('aria-label', globe.title);
     find('#ai-engine').disabled = busy;
     button('noSearch').disabled = busy;
     button('tools').setAttribute('aria-pressed', String(tools && !search));
@@ -171,10 +182,16 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     b.disabled = !busy && !field.value.trim();
     button('new').disabled = !connection || editing;
     button('settings').disabled = editing;
-    mode.hidden = busy || (!tools && !search);
+    const browserTask =
+      /^(?:пожалуйста[, ]+)?(?:зайди|открой|перейди|включи|найди|нажми|прокрути|open|click|play|visit|search)(?:\s|$)/iu.test(
+        field.value.trim()
+      );
+    mode.hidden = busy || (!tools && !search && !browserTask);
     const info = search
       ? 'Запрос получит поисковик. Результаты можно будет показать модели.'
-      : 'Vela запросит подтверждение каждого шага. Для работы нужна модель с поддержкой инструментов.';
+      : tools
+        ? 'Поиск и управление включены. Каждый шаг нужно подтвердить.'
+        : 'Сейчас доступен только чат. Нажмите «Инструменты», чтобы Vela могла управлять вкладкой.';
     if (mode.textContent !== info) mode.textContent = info;
   }
   function reset() {
@@ -182,7 +199,6 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     history = [];
     log.replaceChildren();
     field.value = '';
-    tools = false;
     search = false;
     find('.ai-start').hidden = false;
     autoHeight();
@@ -417,6 +433,7 @@ export function createAssistant({ send, schedule, toast, open, back }) {
   function stop(label, failed = false) {
     const work = operation;
     if (work) {
+      if (work.stage === 'provider' && history.at(-1)?.role === 'user') history.pop();
       tell('cancel');
       if (work.partial) answer(work.partial);
     }
@@ -424,6 +441,11 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     snapshot = null;
     finish();
     if (label) note(label, failed ? 'TriangleAlert' : 'CircleMinus', failed);
+    if (failed && work?.question && !field.value && !work.direct && !work.manual) {
+      field.value = work.question;
+      autoHeight();
+      syncButtons();
+    }
   }
   const fail = (msg) => stop(msg, true);
   function wait(label) {
@@ -850,6 +872,11 @@ export function createAssistant({ send, schedule, toast, open, back }) {
   }
   function handleResponse(msg) {
     switch (msg.kind) {
+      case 'aiSuspended':
+        cancelListing();
+        clearSecret();
+        if (operation) stop('Запрос остановлен при сворачивании Vela.');
+        break;
       case 'aiStatus':
         connection = msg.connection;
         canRemember = msg.canRemember;
@@ -934,6 +961,9 @@ export function createAssistant({ send, schedule, toast, open, back }) {
       case 'guide':
         if (!operation) {
           tools = el.dataset.ai === 'guide' || !tools;
+          try {
+            localStorage.setItem('vela-tools-enabled', String(tools));
+          } catch {}
           search = false;
           syncButtons();
           focus();
@@ -1030,5 +1060,10 @@ export function createAssistant({ send, schedule, toast, open, back }) {
     adjust();
     schedule();
   });
-  return { sync, handle: handleResponse, toggle, covers: () => (visible || closing) && expanded };
+  return {
+    sync,
+    handle: handleResponse,
+    toggle,
+    covers: () => (visible || closing) && expanded && !s.android,
+  };
 }

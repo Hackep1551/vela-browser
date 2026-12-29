@@ -16,6 +16,20 @@
 *.dmg
 __pycache__/
 
+# Android builds, local settings and signing material
+/android/build/
+/android/.gradle/
+/android/.idea/
+/android/rust/target/
+/android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.apks
+*.idsig
+
 # Machine-specific files
 .env
 .env.*

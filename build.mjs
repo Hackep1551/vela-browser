@@ -30,9 +30,11 @@ const icons = [
   'CircleX',
   'Clock3',
   'CodeXml',
+  'CreditCard',
   'Database',
   'EllipsisVertical',
   'ExternalLink',
+  'Eye',
   'EyeOff',
   'Feather',
   'FileText',
@@ -78,6 +80,7 @@ const icons = [
   'Trash2',
   'TriangleAlert',
   'Undo2',
+  'Upload',
   'UserRound',
   'WifiOff',
   'X',
@@ -153,7 +156,15 @@ const nativeWindow = read('src/window.html')
   .replace(
     '/*THEME*/',
     () =>
-      read('src/style.css') + '\n' + read('browser/ui/browser.css') + '\n' + read('browser/ui/assistant.css')
+      read('src/style.css') +
+      '\n' +
+      read('browser/ui/browser.css') +
+      '\n' +
+      read('browser/ui/assistant.css') +
+      '\n' +
+      read('browser/ui/wallet.css') +
+      '\n' +
+      read('browser/ui/android.css')
   )
   .replace('/*DATA*/', () => `const LIB=${JSON.stringify({ symbols, logos, assets, thumbs })};`)
   .replace('/*BUNDLE*/', () => nativeScript.replace(/<\/script/gi, '<\\/script'))
