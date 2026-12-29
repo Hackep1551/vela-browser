@@ -16,6 +16,7 @@ pub struct Check {
     pub deadline: Instant,
     started: Instant,
     online: bool,
+    extensions: bool,
     search: bool,
     local_model: bool,
     local_site: Option<String>,
@@ -25,6 +26,7 @@ pub struct Check {
 }
 impl Check {
     pub fn from_args(args: &[String]) -> Result<Option<Self>, Box<dyn Error>> {
+        let extensions = args.iter().any(|v| v == "--check-extensions");
         let search = args.iter().any(|v| v == "--check-search");
         let local_port = args
             .iter()
@@ -32,7 +34,7 @@ impl Check {
             .map(str::parse::<u16>)
             .transpose()?;
         let online = local_port.is_some() || search || args.iter().any(|v| v == "--check-online");
-        if !online && !args.iter().any(|v| v == "--check") {
+        if !online && !extensions && !args.iter().any(|v| v == "--check") {
             return Ok(None);
         }
         let root = std::env::temp_dir().join(format!(
@@ -56,6 +58,7 @@ impl Check {
             restarting: false,
             started: Instant::now(),
             online,
+            extensions,
             search,
             local_model: local_port.is_some(),
             local_site: if local_port.is_some() && args.iter().any(|v| v == "--with-tools") {
@@ -80,11 +83,12 @@ impl Check {
     pub fn start(&self, b: &Browser) {
         self.log("interface");
         let js = format!(
-            "({})({},{},{});",
+            "({})({},{},{},{});",
             include_str!("../tests/check.js"),
-            json!({"online":self.online,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
+            json!({"online":self.online,"extensions":self.extensions,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
             include_str!("../tests/assistant.js"),
-            include_str!("../tests/wallet.js")
+            include_str!("../tests/wallet.js"),
+            include_str!("../tests/extensions.js")
         );
         let _ = b.ui.evaluate_script(&js);
     }
@@ -139,6 +143,32 @@ impl Check {
                         format!("({})({})", include_str!("../tests/fields.js"), json!(step));
                     let _ = view.evaluate_script_with_callback(&script, move |value| {
                         send(&sender, Message::TestResult(value == "true"))
+                    });
+                }
+                None
+            }
+            #[cfg(windows)]
+            "extension-window" if !self.online => {
+                if let Some(panel) = &b.extension_panel {
+                    let sender = b.sender();
+                    let _=panel.web.evaluate_script_with_callback(
+                        "!!(document.body?.textContent.includes('Panel fixture') && window.ipc===undefined && chrome.runtime?.id)",
+                        move|v|send(&sender,Message::TestResult(v=="true")));
+                } else {
+                    b.push(json!({"kind":"checked","ok":false}))
+                }
+                None
+            }
+            "extension-enabled" | "extension-absent" if !self.online => {
+                if let Some(view) = b.visible_view() {
+                    let sender = b.sender();
+                    let test = if s == "extension-enabled" {
+                        "document.documentElement.dataset.velaExample==='installed' && getComputedStyle(document.body).getPropertyValue('--vela-check').trim()==='ok' && window.ipc===undefined"
+                    } else {
+                        "!document.documentElement.dataset.velaExample && !getComputedStyle(document.body).getPropertyValue('--vela-check') && window.ipc===undefined"
+                    };
+                    let _ = view.evaluate_script_with_callback(test, move |v| {
+                        send(&sender, Message::TestResult(v == "true"))
                     });
                 }
                 None

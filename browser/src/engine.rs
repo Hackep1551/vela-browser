@@ -67,11 +67,19 @@ impl Host {
 pub struct Engines {
     context: WebContext,
     #[cfg(windows)]
+    private_context: WebContext,
+    #[cfg(windows)]
+    private_env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    #[cfg(windows)]
     env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
 }
 impl Engines {
     pub fn new(path: PathBuf) -> Self {
         Self {
+            #[cfg(windows)]
+            private_context: WebContext::new(Some(path.with_file_name("PrivateSites"))),
+            #[cfg(windows)]
+            private_env: None,
             context: WebContext::new(Some(path)),
             #[cfg(windows)]
             env: None,
@@ -89,7 +97,15 @@ impl Engines {
         let loads = tx.clone();
         let names = tx.clone();
         let downloads = tx.clone();
-        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+        #[cfg(windows)]
+        let context = if private {
+            &mut self.private_context
+        } else {
+            &mut self.context
+        };
+        #[cfg(not(windows))]
+        let context = &mut self.context;
+        let builder = WebViewBuilder::new_with_web_context(context)
             .with_bounds(
                 Area {
                     x: 0,
@@ -161,7 +177,12 @@ impl Engines {
         #[cfg(windows)]
         let builder = {
             use wry::WebViewBuilderExtWindows;
-            match &self.env {
+            let builder = builder.with_browser_extensions_enabled(!private);
+            match if private {
+                &self.private_env
+            } else {
+                &self.env
+            } {
                 Some(env) => builder.with_environment(env.clone()),
                 None => builder,
             }
@@ -170,8 +191,13 @@ impl Engines {
         #[cfg(windows)]
         {
             use wry::WebViewExtWindows;
-            if self.env.is_none() {
-                self.env = Some(view.environment())
+            let env = if private {
+                &mut self.private_env
+            } else {
+                &mut self.env
+            };
+            if env.is_none() {
+                *env = Some(view.environment())
             }
             windows_host::attach(&view, key, tx, private)?;
         }

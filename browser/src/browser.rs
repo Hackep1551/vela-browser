@@ -26,7 +26,15 @@ pub enum Message {
     Wallet(crate::wallet::Event),
     Form(crate::forms::Event),
     Release(crate::updates::ResultState),
-    Cleared { logins: bool, ok: bool },
+    Install(crate::installer::Event),
+    Extensions(crate::extensions::Event),
+    #[cfg(windows)]
+    ExtensionPanel(u64, crate::extensions::windows::Panel),
+    Updated,
+    Cleared {
+        logins: bool,
+        ok: bool,
+    },
     TestResult(bool),
     Assistant(crate::assistant::Event),
     Guide(crate::guide::Event),
@@ -52,6 +60,8 @@ pub enum Signal {
 }
 
 struct Guest {
+    #[cfg(not(windows))]
+    user_scripts: crate::user_scripts::UserScripts,
     key: u64, // unique to this renderer, even if a closed tab ID is reused
     view: WebView,
     private: bool,
@@ -101,6 +111,9 @@ fn guide_page<'a>(
 
 pub struct Browser {
     pub ui: WebView,
+    #[cfg(windows)]
+    pub extension_panel: Option<crate::extensions::windows::PanelView>,
+    extensions: crate::extensions::Manager,
     guests: HashMap<Id, Guest>,
     spare: Option<Guest>,
     engines: Engines,
@@ -116,6 +129,8 @@ pub struct Browser {
     wallet: crate::wallet::Wallet,
     ready: bool,
     checking_updates: bool,
+    updater: crate::installer::Updater,
+    pending_update: Option<crate::platform_update::Prepared>,
     assistant: crate::assistant::Assistant,
     guide: crate::guide::Driver,
 }
@@ -136,6 +151,9 @@ impl Browser {
             host,
             ui,
             tx,
+            #[cfg(windows)]
+            extension_panel: None,
+            extensions: crate::extensions::Manager::new(&root),
             engines: Engines::new(root.join("Sites")),
             guide: crate::guide::Driver::default(),
             assistant: crate::assistant::Assistant::new(root, testing || cfg!(feature = "ui-test")),
@@ -148,12 +166,16 @@ impl Browser {
             testing,
             ready: false,
             checking_updates: false,
+            updater: Default::default(),
+            pending_update: None,
             forms: crate::forms::Forms::new(testing),
             generation: 0,
         }
     }
     pub fn ready(&mut self) {
         if self.ready {
+            self.updater.cancel();
+            self.pending_update = None;
             self.guide.reset(None, false);
             self.guests.clear();
             self.visible = None;
@@ -161,13 +183,14 @@ impl Browser {
             self.host.window.set_title("Vela");
         }
         self.assistant.cancel();
+        self.extensions.clear_preview();
         self.forms.reset();
         if self.ready {
             self.wallet.enqueue(crate::wallet::Task::Lock);
         }
         self.ready = true;
         let url = self.startup.take();
-        self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"tor":crate::tor::available(),"url":url}));
+        self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"inAppUpdate":crate::platform_update::ASSET.is_some(),"isolatedScripts":true,"tor":crate::tor::available(),"url":url}));
         self.push(self.assistant.status());
         if !self.testing || cfg!(target_os = "linux") {
             self.host.window.set_visible(true);
@@ -215,7 +238,17 @@ impl Browser {
         let view = self
             .engines
             .make(&self.host, &self.tx, key, private, self.testing)?;
+        #[cfg(not(windows))]
+        let user_scripts = {
+            let mut scripts = crate::user_scripts::UserScripts::default();
+            if !private {
+                scripts.update(&view, &self.extensions.scripts())
+            }
+            scripts
+        };
         Ok(Guest {
+            #[cfg(not(windows))]
+            user_scripts,
             view,
             key,
             private,
@@ -333,7 +366,16 @@ impl Browser {
             self.visible = None;
         }
         if layout.private {
+            #[cfg(windows)]
+            {
+                self.extension_panel = None;
+            }
             if !self.placement.private {
+                self.updater.cancel();
+                if self.pending_update.take().is_some() {
+                    self.push(crate::installer::failure("canceled"));
+                }
+                self.extensions.clear_preview();
                 self.wallet.enqueue(crate::wallet::Task::Lock);
             }
             self.assistant.cancel();
@@ -472,10 +514,55 @@ impl Browser {
                     self.push(json!({"kind":"wallet","call":call,"error":"Хранилище занято. Повторите чуть позже."}));
                 }
             }
+            Command::Extensions { call, request } => {
+                if self.placement.private {
+                    self.push(crate::extensions::error(
+                        call,
+                        "В приватной вкладке расширения выключены.",
+                    ));
+                } else {
+                    #[cfg(windows)]
+                    if matches!(
+                        *request,
+                        crate::extensions::Request::Set { .. }
+                            | crate::extensions::Request::Remove { .. }
+                    ) {
+                        self.extension_panel = None;
+                    }
+                    let effect = self.extensions.request(call, *request, &self.tx);
+                    self.extension_effect(effect)
+                }
+            }
             Command::CheckUpdates {} => {
-                if !self.checking_updates {
+                if !self.placement.private && !self.checking_updates {
                     self.checking_updates = true;
                     crate::updates::start(&self.tx, self.testing || cfg!(feature = "ui-test"));
+                }
+            }
+            Command::InstallUpdate { tag } => {
+                let blocked = self.testing
+                    || cfg!(feature = "ui-test")
+                    || self.placement.private
+                    || self.pending_update.is_some();
+                if let Some(message) = self.updater.begin(&self.tx, tag, PathBuf::new(), blocked) {
+                    self.push(message);
+                }
+            }
+            Command::CancelUpdate {} => {
+                self.updater.cancel();
+                if self.pending_update.take().is_some() {
+                    self.push(crate::installer::failure("canceled"))
+                }
+            }
+            Command::RestartUpdate {} => {
+                if let Some(update) = self.pending_update.take() {
+                    if self.placement.private {
+                        self.push(crate::installer::failure("canceled"));
+                    } else if update.apply().is_ok() {
+                        send(&self.tx, Message::Updated);
+                    } else {
+                        self.push(crate::installer::failure("disk"));
+                    }
                 }
             }
             Command::OpenTor {} => {
@@ -505,6 +592,85 @@ impl Browser {
             Command::Ready {} | Command::Flushed {} | Command::Check { .. } => {}
         }
     }
+    #[cfg(windows)]
+    fn regular_view(&mut self) -> Option<&WebView> {
+        if self.spare.is_none() && !self.guests.values().any(|g| !g.private) {
+            self.spare = self.build(false).ok();
+        }
+        self.guests
+            .values()
+            .find(|g| !g.private)
+            .or(self.spare.as_ref())
+            .map(|g| &g.view)
+    }
+
+    #[cfg(windows)]
+    pub fn open_extension(
+        &mut self,
+        call: u64,
+        action: crate::extensions::windows::Panel,
+        target: &tao::event_loop::EventLoopWindowTarget<Message>,
+    ) {
+        if self.placement.private {
+            return;
+        }
+        let _ = self.regular_view();
+        let source = self
+            .guests
+            .values()
+            .find(|g| !g.private)
+            .or(self.spare.as_ref());
+        match source.and_then(|g| {
+            action
+                .open(&g.view, &self.host.window, self.testing, target)
+                .ok()
+        }) {
+            Some(panel) => {
+                self.extension_panel = Some(panel);
+                self.push(json!({"kind":"extensions","call":call,"data":null}));
+            }
+            None => self.push(crate::extensions::error(
+                call,
+                "Не удалось открыть окно расширения.",
+            )),
+        }
+    }
+
+    fn extension_effect(&mut self, effect: crate::extensions::Effect) {
+        use crate::extensions::Effect;
+        match effect {
+            Effect::Reply(data) => self.push(data),
+            Effect::Pending => (),
+            #[cfg(windows)]
+            Effect::Native(call, op) => {
+                let tx = self.tx.clone();
+                let result = self
+                    .regular_view()
+                    .ok_or("Не удалось открыть профиль WebView2.")
+                    .and_then(|view| crate::extensions::windows::start(view, tx, call, op));
+                if let Err(reason) = result {
+                    let response = self.extensions.complete(call, Err(reason));
+                    self.extension_effect(response)
+                }
+            }
+            #[cfg(windows)]
+            Effect::Panel(call, spec) => send(&self.tx, Message::ExtensionPanel(call, spec)),
+            #[cfg(not(windows))]
+            Effect::Scripts(data) => {
+                let entries = self.extensions.scripts();
+                for tab in self
+                    .spare
+                    .iter_mut()
+                    .chain(self.guests.values_mut())
+                    .filter(|g| !g.private)
+                {
+                    tab.user_scripts.update(&tab.view, &entries);
+                }
+                self.push(data)
+            }
+        }
+    }
+
     fn page(&mut self, key: u64, signal: Signal) {
         let Some((&id, g)) = self.guests.iter_mut().find(|(_, guest)| guest.key == key) else {
             return;
@@ -629,6 +795,24 @@ impl Browser {
                         if let Some(reply) = self.forms.fill(ticket, item, page, &self.tx) {
                             self.push(reply)
                         }
+                    }
+                }
+            }
+            Message::Updated => (),
+            #[cfg(windows)]
+            Message::ExtensionPanel(_, _) => (),
+            Message::Extensions(event) => {
+                let effect = self.extensions.event(event);
+                self.extension_effect(effect)
+            }
+            Message::Install(event) => {
+                use crate::installer::Step;
+                match self.updater.receive(event, self.placement.private) {
+                    Step::Notify(msg) => self.push(msg),
+                    Step::Ignore => (),
+                    Step::Apply(file) => {
+                        self.pending_update = Some(file);
+                        self.push(json!({"kind":"installation","status":"prepared"}));
                     }
                 }
             }

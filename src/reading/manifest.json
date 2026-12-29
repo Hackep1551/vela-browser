@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Чтение",
+  "version": "1.0",
+  "description": "Сужает колонку статьи и увеличивает межстрочный интервал на страницах с тегом article. Использует только CSS.",
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "css": ["article.css"]
+    }
+  ]
+}

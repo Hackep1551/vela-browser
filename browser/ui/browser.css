@@ -206,6 +206,22 @@ body:not(.on-home) .address .urlinfo {
   flex: none;
   color: var(--accent);
 }
+.release-card p {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  margin: 0 0 4px;
+}
+.release-card progress {
+  width: 100%;
+  height: 6px;
+  margin-bottom: 8px;
+  accent-color: var(--accent);
+}
+#release-offer strong [data-percent] {
+  display: inline;
+  color: var(--accent);
+}
 .release-card .primary,
 .release-card .second {
   width: 100%;

@@ -35,7 +35,7 @@ await ui.addInitScript(() => {
     postMessage(raw) {
       const { cmd, call, request, ...meta } = JSON.parse(raw);
       const deliver = (m) => queueMicrotask(() => window.__vela(m));
-      if (cmd === 'ready') deliver({ kind: 'ready', windows: true, version: '0.6.0', testing: true });
+      if (cmd === 'ready') deliver({ kind: 'ready', windows: true, version: '0.7.0', testing: true });
       if (cmd === 'settings') window.changes.push(meta);
       if (cmd !== 'wallet') return;
       window.requests.push(request.op);

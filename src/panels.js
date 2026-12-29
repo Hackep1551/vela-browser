@@ -1,3 +1,4 @@
+import { extensionsPanel } from './extensions.js';
 import { updatesPanel } from './updates.js';
 import {
   esc,
@@ -46,6 +47,7 @@ const titles = {
   tabs: 'Открытые вкладки',
   info: 'Сведения о странице',
   help: 'О браузере',
+  extensions: 'Расширения',
   forgetLogins: 'Удалить пароли WebView2?',
 };
 export const note = (t) => `<p class="notice">${t}</p>`;
@@ -292,6 +294,8 @@ function browserPanel(type) {
           ? link('add', 'Plus', 'Добавить ярлык')
           : note('Можно разместить до восьми ярлыков.'))
       );
+    case 'extensions':
+      return extensionsPanel();
     case 'menu':
       return [
         link('new', 'Plus', 'Новая вкладка', '', key(mod + ' T')),
@@ -305,6 +309,7 @@ function browserPanel(type) {
         hr,
         link('bookmarks', 'Bookmark', 'Закладки'),
         link('history', 'History', 'История', '', key(mac ? '⌘ Y' : 'Ctrl H')),
+        secret ? '' : link('extensions', 'Puzzle', 'Расширения'),
         link('downloads', 'ArrowDownToLine', 'Загрузки', '', key(mac ? '⌘ ⇧ J' : 'Ctrl J')),
         home
           ? ''
@@ -330,7 +335,8 @@ function browserPanel(type) {
         link('privacy', 'Shield', 'Приватность') +
         (secret
           ? ''
-          : link('passwords', 'KeyRound', 'Пароли и карты') +
+          : link('extensions', 'Puzzle', 'Расширения', 'Установка и управление') +
+            link('passwords', 'KeyRound', 'Пароли и карты') +
             link(
               'importData',
               'Upload',

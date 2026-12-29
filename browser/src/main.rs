@@ -4,18 +4,23 @@ mod assistant;
 mod browser;
 mod checks;
 mod engine;
+mod extensions;
 mod forms;
 mod guide;
+mod installer;
 #[cfg(target_os = "linux")]
 mod linux_host;
 #[cfg(target_os = "macos")]
 mod mac_menu;
+mod platform_update;
 mod protocol;
 mod secrets;
 #[cfg(any(windows, target_os = "linux", test))]
 mod shortcuts;
 mod tor;
 mod updates;
+#[cfg(not(windows))]
+mod user_scripts;
 mod vault_store;
 mod wallet;
 #[cfg(windows)]
@@ -71,6 +76,7 @@ fn data_root() -> Result<PathBuf, Box<dyn Error>> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    platform_update::finish(&args);
     let mut check = Check::from_args(&args)?;
     let root = match &check {
         Some(check) => check.root.clone(),
@@ -167,7 +173,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     linux_host::shortcuts(&ui, 0, &proxy);
     let mut browser = Browser::new(host, ui, interface, root, proxy, url, check.is_some());
     let mut closing = None;
-    event_loop.run(move |event, _, flow| {
+    event_loop.run(move |event, _target, flow| {
         #[cfg(target_os = "macos")]
         let _keep_menu_target = &menu;
         if matches!(event, Event::LoopDestroyed) {
@@ -189,6 +195,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             return;
         }
         match event {
+            #[cfg(windows)]
+            Event::WindowEvent {
+                window_id, event, ..
+            } if window_id != browser.host.window.id() => {
+                if let Some(panel) = &browser.extension_panel
+                    && panel.window.id() == window_id
+                    && matches!(event, WindowEvent::CloseRequested)
+                {
+                    browser.extension_panel = None;
+                }
+            }
+            #[cfg(windows)]
+            Event::UserEvent(Message::ExtensionPanel(call, panel)) => {
+                browser.open_extension(call, panel, _target)
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -225,6 +246,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     check.start(&browser);
                 }
             }
+            Event::UserEvent(Message::Updated) => *flow = ControlFlow::Exit,
             Event::UserEvent(message) => browser.event(message),
             _ => {}
         }

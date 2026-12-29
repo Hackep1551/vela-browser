@@ -7,6 +7,8 @@ pub enum Message {
     Assistant(assistant::Event),
     Guide(guide::Event),
     Release(updates::ResultState),
+    Install(crate::installer::Event),
+    Extensions(crate::extensions::Event),
 }
 
 #[derive(Clone)]

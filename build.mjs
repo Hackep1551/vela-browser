@@ -11,6 +11,12 @@ const data = (file, type = 'image/webp') =>
   'data:' + type + ';base64,' + fs.readFileSync(file).toString('base64');
 const symbols = {};
 const icons = [
+  'Puzzle',
+  'FileArchive',
+  'ShieldCheck',
+  'BookOpenText',
+  'Pin',
+  'PinOff',
   'Aperture',
   'ArrowDown',
   'ArrowDownToLine',
@@ -146,6 +152,7 @@ const nativeScript = (
     bundle: true,
     write: false,
     format: 'iife',
+    loader: { '.css': 'text' },
     target: ['es2020'],
     charset: 'utf8',
     minify: true,
@@ -161,6 +168,8 @@ const nativeWindow = read('src/window.html')
       read('browser/ui/browser.css') +
       '\n' +
       read('browser/ui/assistant.css') +
+      '\n' +
+      read('browser/ui/extensions.css') +
       '\n' +
       read('browser/ui/wallet.css') +
       '\n' +

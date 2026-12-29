@@ -54,7 +54,7 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.webkit:webkit:1.15.0'
+    implementation 'androidx.webkit:webkit:1.18.0'
     implementation 'androidx.activity:activity:1.11.0'
 }
 
@@ -65,7 +65,7 @@ def prepareVela = tasks.register('prepareVela', Exec) {
     environment 'VELA_NDK', androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath
     inputs.files(
         fileTree('rust') { exclude 'target/**' },
-        fileTree('../browser/src'),
+        fileTree('../browser/src'), fileTree('src/main/assets'),
         fileTree('../browser/ui') { exclude 'vela.html' },
         fileTree('../src'), fileTree('../assets'),
         file('../package.json'), file('../package-lock.json'),

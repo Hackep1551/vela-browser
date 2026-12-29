@@ -1,7 +1,8 @@
 async function check(
-  { online, base, restarting, linux, windows, search, localModel, localSite },
+  { online, extensions, base, restarting, linux, windows, search, localModel, localSite },
   assistantCheck,
-  walletCheck
+  walletCheck,
+  extensionCheck
 ) {
   const $ = (q) => document.querySelector(q);
   const buttons = (name) => [...document.querySelectorAll('[data-do="' + name + '"]')];
@@ -105,6 +106,26 @@ async function check(
       assert(!btn('releaseOpen') && count() === 1, 'no download or navigation after check');
       await dismiss();
       send('manual release check ok');
+    }
+    if (extensions) {
+      await extensionCheck({
+        base,
+        windows,
+        $,
+        assert,
+        click,
+        btn,
+        checked,
+        enter,
+        wait,
+        pause,
+        send,
+        complete,
+        dismiss,
+        selected,
+      });
+      send('pass');
+      return;
     }
     if (search || localModel) {
       await assistantCheck({

@@ -165,6 +165,15 @@ pub enum Command {
     Downloads {},
     OpenTor {},
     CheckUpdates {},
+    Extensions {
+        call: u64,
+        request: Box<crate::extensions::Request>,
+    },
+    InstallUpdate {
+        tag: String,
+    },
+    CancelUpdate {},
+    RestartUpdate {},
     Wallet {
         call: u64,
         request: Box<crate::wallet::Request>,
@@ -266,6 +275,8 @@ mod tests {
             r#"{"cmd":"open","id":-2,"private":false,"url":"https://example.org"}"#,
             r#"{"cmd":"ready","url":"http://example.org"}"#,
             r#"{"cmd":"checkUpdates","url":"https://example.org/"}"#,
+            r#"{"cmd":"installUpdate","tag":"v1.0.0","url":"https://example.org/"}"#,
+            r#"{"cmd":"restartUpdate","path":"whatever"}"#,
             r#"{"cmd":"delete"}"#,
             r#"{"cmd":"openTor","url":"https://example.org"}"#,
             r#"{"cmd":"assistant","request":{"op":"execute","code":"hello"}}"#,

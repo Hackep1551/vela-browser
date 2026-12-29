@@ -32,9 +32,10 @@ final class NativeBridge {
         this.drain = drain;
     }
 
-    native boolean start(String root, String address, boolean testing);
+    native boolean start(String root, String cache, String address, boolean testing);
     native void close();
     native boolean allowed(String url);
+    native boolean blocked(String url, String initiatorHost, String resource, String method);
     native String watch(boolean testing);
     native String exchange(int kind, String data, long ticket, String url, long tab, long document);
 

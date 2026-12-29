@@ -29,12 +29,34 @@ await page.addInitScript(() => {
         send({
           kind: 'ready',
           testing: true,
-          version: '0.6.0',
+          version: '0.7.0',
           android: true,
+          inAppUpdate: true,
+          isolatedScripts: false,
           privateSupported: location.hash !== '#old',
         });
         send({ kind: 'aiStatus', connection: null, canRemember: true, remembered: false });
       }
+      if (packet.cmd === 'extensions') {
+        const { op } = packet.request;
+        const data =
+          op === 'inspect'
+            ? {
+                name: '<img src=x onerror=alert(1)>',
+                version: '1.0',
+                id: 'a'.repeat(32),
+                sites: ['https://example.org/*'],
+                permissions: [],
+                optional: [],
+                javascript: true,
+              }
+            : op === 'list'
+              ? []
+              : null;
+        send({ kind: 'extensions', call: packet.call, data });
+      }
+      if (packet.cmd === 'checkUpdates')
+        send({ kind: 'release', result: { status: 'available', tag: 'v0.8.0' } });
       if (packet.cmd === 'wallet')
         send({ kind: 'wallet', call: packet.call, data: { exists: false, unlocked: false } });
       if (packet.cmd === 'open') {
@@ -97,6 +119,37 @@ try {
     assert.equal(await count(), '1');
     assert.equal(await q('.tablist:visible').count(), 0);
     await checkFit('home ' + width);
+    if (width === 320 || height < 400) {
+      await tap('menu');
+      await inMenu('extensions');
+      await inMenu('extSample');
+      const preview = q('.extension-preview');
+      await preview.waitFor();
+      assert.match(await preview.innerText(), /общей среде/);
+      assert.equal(await preview.locator('img').count(), 0);
+      assert.equal(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true);
+      assert.equal((await last('extensions')).request.op, 'inspect');
+      await inMenu('extCancel');
+      await q('#ext-package').waitFor({ state: 'attached' });
+      await inMenu('dismiss');
+      await q('#drawer').waitFor({ state: 'hidden' });
+      await tap('menu');
+      await inMenu('help');
+      await inMenu('releaseCheck');
+      await inMenu('releaseInstall');
+      assert.equal(await last('installUpdate'), undefined);
+      await inMenu('releaseConfirm');
+      assert.deepEqual(await last('installUpdate'), { cmd: 'installUpdate', tag: 'v0.8.0' });
+      await page.evaluate(() => window.__vela({ kind: 'installation', status: 'permissionNeeded' }));
+      assert.match(await q('.release-card').innerText(), /Android/);
+      await page.evaluate(() =>
+        window.__vela({ kind: 'installation', status: 'failed', reason: 'canceled' })
+      );
+      assert.equal(await last('restartUpdate'), undefined);
+      await inMenu('releaseSkip');
+      await inMenu('dismiss');
+      await q('#drawer').waitFor({ state: 'hidden' });
+    }
     if (theme === 'orbit') {
       const gap = await page.evaluate(
         () =>
@@ -151,6 +204,10 @@ try {
     assert.equal((await last('open')).private, true);
     assert.equal(await q('.ai-tool').count(), 0);
     await checkFit('private ' + width);
+    await tap('menu');
+    assert.equal(await q('#drawer [data-do="extensions"]').count(), 0);
+    await inMenu('dismiss');
+    await q('#drawer').waitFor({ state: 'hidden' });
     assert.equal(await back(), true);
     assert.equal(await back(), true);
     await q('body:not(.incognito)').waitFor();

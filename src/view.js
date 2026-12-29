@@ -1,3 +1,4 @@
+import { pinnedActions } from './extensions.js';
 import { $, $$, btn, icon, mark, esc, fav, avatar, mod, dateText, clock, themes, countTabs } from './kit.js';
 import {
   state as s,
@@ -119,6 +120,7 @@ export function tools() {
  </div>
  ${!home && t.zoom && t.zoom !== 1 ? `<button class="zoom-tag" data-do="actual" title="Вернуть масштаб 100%">${Math.round(t.zoom * 100)}%</button>` : ''}
  <div class="extras">
+ ${!priv && !s.android ? `<span class="pinned-actions">${pinnedActions()}</span>${btn('extensions', 'Puzzle', 'Расширения', 'extension-tool', 18)}` : ''}
  ${!priv ? btn('assistant', 'Sparkles', s.android ? 'Помощник Vela AI' : 'Помощник Vela AI · ' + mod + ' ⇧ A', 'ai-tool', 19, 'aria-controls="assistant" aria-expanded="false"') : ''}
  ${btn('privacy', priv ? 'EyeOff' : 'Shield', 'Приватность', 'shield', 20)}
  ${btn('downloads', 'ArrowDownToLine', 'Загрузки', 'top-download', 18)}

@@ -36,6 +36,7 @@ if (args.has('--check')) run('cargo', ['test', ...cargoArgs]);
 run('cargo', ['build', ...cargoArgs]);
 const exe = path.join(env.CARGO_TARGET_DIR, 'release', isWindows ? 'vela.exe' : 'vela');
 if (args.has('--check')) run(exe, ['--check'], true);
+if (args.has('--check') || args.has('--extensions')) run(exe, ['--check-extensions'], true);
 if (args.has('--online')) run(exe, ['--check-online'], true);
 if (args.has('--search')) run(exe, ['--check-search'], true);
 

@@ -36,7 +36,14 @@ await page.addInitScript(() => {
       const call = JSON.parse(data);
       window.calls.push(call);
       if (call.cmd === 'ready')
-        queueMicrotask(() => window.__vela({ kind: 'ready', windows: true, version: '0.5.0' }));
+        queueMicrotask(() =>
+          window.__vela({
+            kind: 'ready',
+            windows: true,
+            inAppUpdate: window.direct === true,
+            version: window.direct ? '0.7.0' : '0.5.0',
+          })
+        );
     },
   };
 });
@@ -147,6 +154,42 @@ try {
   await page.waitForFunction(() => window.calls.some((c) => c.cmd === 'checkUpdates'));
   await reply({ status: 'current' });
   assert.equal(await offer.isVisible(), false);
+  await page.addInitScript(() => {
+    window.direct = true;
+  });
+  await page.reload();
+  await q('#query').waitFor();
+  const messages = (name) => page.evaluate((cmd) => window.calls.filter((c) => c.cmd === cmd), name);
+  const installation = (data) =>
+    page.evaluate((msg) => window.__vela({ kind: 'installation', ...msg }), data);
+  await page.clock.fastForward(12000);
+  await reply({ status: 'available', tag: 'v0.8.0' });
+  await offer.waitFor();
+  await action('releaseInstall');
+  await q('[data-do="releaseConfirm"]').waitFor();
+  assert.deepEqual(await messages('installUpdate'), []);
+  await action('releaseCancel');
+  await close();
+  assert.deepEqual(await messages('installUpdate'), []);
+  await action('releaseInstall');
+  await action('releaseConfirm');
+  assert.deepEqual(await messages('installUpdate'), [{ cmd: 'installUpdate', tag: 'v0.8.0' }]);
+  await installation({ status: 'progress', percent: 45 });
+  await installation({ status: 'progress', percent: 67 });
+  assert.equal(await q('.release-card progress').getAttribute('value'), '67');
+  await action('releaseCancel');
+  assert.deepEqual(await messages('cancelUpdate'), [{ cmd: 'cancelUpdate' }]);
+  await installation({ status: 'failed', reason: 'canceled' });
+  await action('releaseInstall');
+  await action('releaseConfirm');
+  await installation({ status: 'failed', reason: 'invalid' });
+  assert.match(await q('.release-card').innerText(), /подпись/);
+  assert.deepEqual(await messages('restartUpdate'), []);
+  await action('releaseInstall');
+  await action('releaseConfirm');
+  await installation({ status: 'prepared' });
+  assert.deepEqual(await messages('restartUpdate'), [{ cmd: 'restartUpdate' }]);
+  assert.deepEqual(await opened(), []);
   assert.deepEqual(failures, []);
   console.log(
     'Release checks passed · daily timer, privacy, postponed and skipped tags, manual check, destination, offline mode'

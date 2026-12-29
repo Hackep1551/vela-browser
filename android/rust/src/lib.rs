@@ -3,10 +3,15 @@
 #[path = "../../../browser/src/assistant.rs"]
 mod assistant;
 mod browser;
+#[path = "../../../browser/src/extensions/mod.rs"]
+mod extensions;
 #[path = "../../../browser/src/forms.rs"]
 mod forms;
 #[path = "../../../browser/src/guide.rs"]
 mod guide;
+#[path = "../../../browser/src/installer.rs"]
+mod installer;
+mod platform_update;
 #[path = "../../../browser/src/protocol.rs"]
 mod protocol;
 #[path = "platform.rs"]
@@ -100,6 +105,9 @@ struct Session {
     serial: u64,
     callbacks: HashMap<u64, (Instant, Callback)>,
     updates: bool,
+    updater: installer::Updater,
+    extensions: extensions::Manager,
+    cache: PathBuf,
     foreground: bool,
     startup: Option<String>,
     out: Vec<Value>,
@@ -109,6 +117,7 @@ impl Session {
     fn new(
         peer: std::sync::Arc<secrets::Peer>,
         root: PathBuf,
+        cache: PathBuf,
         startup: Option<String>,
         testing: bool,
     ) -> Self {
@@ -116,6 +125,7 @@ impl Session {
         let tx = Tx { pipe, peer };
         Self {
             wallet: wallet::Wallet::new(&root, false, tx.clone()),
+            extensions: extensions::Manager::new(&root),
             assistant: assistant::Assistant::new(root, testing),
             forms: forms::Forms::new(testing),
             guide: guide::Driver::default(),
@@ -125,6 +135,8 @@ impl Session {
             serial: 0,
             callbacks: HashMap::new(),
             updates: false,
+            updater: Default::default(),
+            cache,
             foreground: true,
             startup,
             out: Vec::new(),
@@ -157,6 +169,26 @@ impl Session {
             self.out.push(json!({"channel":"host","command":value}));
         }
     }
+    fn sync_extensions(&mut self) {
+        let policies = self.extensions.policies();
+        let filtering = !policies.is_empty();
+        if let Ok(mut slot) = FILTERS.write() {
+            *slot = policies;
+        }
+        self.host_value(json!({"cmd":"extensionScripts","scripts":self.extensions.scripts(),"filtering":filtering}));
+    }
+    fn extension_effect(&mut self, effect: extensions::Effect) -> Option<Value> {
+        match effect {
+            extensions::Effect::Reply(reply) => Some(reply),
+            extensions::Effect::Pending => None,
+            extensions::Effect::Panel(panel) => self.host_value(panel),
+            extensions::Effect::Scripts(reply) => {
+                self.sync_extensions();
+                Some(reply)
+            }
+        }
+    }
+
     fn command(&mut self, raw: &str, view: &WebView) {
         let Some(command) = protocol::parse(raw) else {
             return;
@@ -165,15 +197,20 @@ impl Session {
         let page = view.page(&self.layout);
         let reply = match command {
             Command::Ready {} => {
+                self.updater.cancel();
+                self.extensions.clear_preview();
+                self.sync_extensions();
                 let url = self.startup.take();
                 self.emit(Some(
                     json!({"kind":"ready","android":true,"windows":false,"version":VERSION,
-                    "url":url,"testing":self.testing,"tor":false}),
+                    "url":url,"testing":self.testing,"tor":false,"inAppUpdate":true}),
                 ));
                 Some(self.assistant.status())
             }
             Command::Show { layout } => {
                 if layout.private && !self.layout.private {
+                    self.updater.cancel();
+                    self.extensions.clear_preview();
                     self.lock()
                 } else if layout.id != self.layout.id {
                     self.reset(false)
@@ -207,6 +244,34 @@ impl Session {
                 } else {
                     None
                 }
+            }
+            Command::Extensions { call, request } => {
+                if private {
+                    Some(extensions::error(
+                        call,
+                        "В приватной вкладке расширения выключены.",
+                    ))
+                } else {
+                    let removing = match request.as_ref() {
+                        extensions::Request::Remove { id } => Some(id.clone()),
+                        _ => None,
+                    };
+                    let effect = self.extensions.request(call, *request, &self.tx);
+                    if let Some(id) = removing
+                        && matches!(effect, extensions::Effect::Scripts(_))
+                    {
+                        self.host_value(json!({"cmd":"extensionForget","id":id}));
+                    }
+                    self.extension_effect(effect)
+                }
+            }
+            Command::InstallUpdate { tag } => {
+                self.updater
+                    .begin(&self.tx, tag, self.cache.clone(), private || self.testing)
+            }
+            Command::CancelUpdate {} => {
+                self.updater.cancel();
+                None
             }
             Command::CheckUpdates {} if !private && !self.updates => {
                 self.updates = true;
@@ -259,6 +324,25 @@ impl Session {
                 Message::Form(event) if !private && !self.layout.covered => {
                     self.forms.event(event, page, &self.wallet)
                 }
+                Message::Extensions(event) => {
+                    let effect = self.extensions.event(event);
+                    if private {
+                        self.extensions.clear_preview();
+                        None
+                    } else {
+                        self.extension_effect(effect)
+                    }
+                }
+                Message::Install(event) => match self.updater.receive(event, private) {
+                    installer::Step::Notify(msg) => Some(msg),
+                    installer::Step::Ignore => None,
+                    installer::Step::Apply(file) => match file.accept() {
+                        Ok((tag, hash)) => {
+                            self.host_value(json!({"cmd":"installApk","tag":tag,"hash":hash}))
+                        }
+                        Err(_) => Some(installer::failure("disk")),
+                    },
+                },
                 Message::Release(result) => {
                     self.updates = false;
                     Some(json!({"kind":"release","result":result}))
@@ -317,6 +401,9 @@ impl Session {
     }
 }
 
+// Request matching runs on WebView I/O threads. Never lock the UI session here.
+static FILTERS: std::sync::RwLock<Vec<std::sync::Arc<extensions::rules::Policy>>> =
+    std::sync::RwLock::new(Vec::new());
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 fn string(env: &mut JNIEnv, value: &JString) -> String {
     env.get_string(value).map(Into::into).unwrap_or_default()
@@ -327,10 +414,15 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_start(
     mut env: JNIEnv,
     obj: JObject,
     root: JString,
+    cache: JString,
     start: JString,
     testing: jboolean,
 ) -> jboolean {
     let dir = PathBuf::from(string(&mut env, &root));
+    let cache = PathBuf::from(string(&mut env, &cache));
+    if !cache.is_absolute() || !cache.is_dir() {
+        return 0;
+    }
     let initial = web_url(&string(&mut env, &start));
     if !dir.is_absolute() || !dir.is_dir() {
         return 0;
@@ -341,12 +433,15 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_start(
     let Ok(mut session) = SESSION.lock() else {
         return 0;
     };
-    *session = Some(Session::new(peer, dir, initial, testing != 0));
+    *session = Some(Session::new(peer, dir, cache, initial, testing != 0));
     1
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_vela_browser_NativeBridge_close(_env: JNIEnv, _obj: JObject) {
+    if let Ok(mut rules) = FILTERS.write() {
+        rules.clear();
+    }
     if let Ok(mut session) = SESSION.lock()
         && let Some(mut session) = session.take()
     {
@@ -402,4 +497,40 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_exchange(
     env.new_string(json.as_str())
         .map(JString::into_raw)
         .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_vela_browser_NativeBridge_blocked(
+    mut env: JNIEnv,
+    _obj: JObject,
+    address: JString,
+    initiator: JString,
+    kind: JString,
+    method: JString,
+) -> jboolean {
+    let address = string(&mut env, &address);
+    if address.len() > 16384 {
+        return 0;
+    }
+    let Ok(mut url) = url::Url::parse(&address) else {
+        return 0;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return 0;
+    }
+    url.set_fragment(None);
+    let Some(domain) = url.host_str() else {
+        return 0;
+    };
+    let origin = string(&mut env, &initiator).to_ascii_lowercase();
+    let resource = string(&mut env, &kind);
+    let verb = string(&mut env, &method).to_ascii_lowercase();
+    let Ok(policies) = FILTERS.read() else {
+        return 0;
+    };
+    u8::from(
+        policies
+            .iter()
+            .any(|p| p.blocks(url.as_str(), domain, &origin, &resource, &verb)),
+    )
 }

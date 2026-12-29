@@ -57,6 +57,11 @@ public final class BrowserActivity extends ComponentActivity {
     private static final String EPHEMERAL = "vela-private-";
     private final ActivityResultLauncher<String[]> chooseDocument =
             registerForActivityResult(new ActivityResultContracts.OpenDocument(), this::selectedFile);
+    private final AppUpdate appUpdate = new AppUpdate(this, this::canUpdate, this::updateStatus);
+    private ExtensionPanel extensionPanel;
+    private ExtensionStorage extensionStorage;
+    private volatile boolean filtering;
+    private JSONArray extensionScripts = new JSONArray();
     private final Map<Long, Tab> tabs = new HashMap<>();
     private NativeBridge bridge;
     private WebView shell;
@@ -89,10 +94,13 @@ public final class BrowserActivity extends ComponentActivity {
                 navigateBack();
             }
         });
+        extensionStorage = new ExtensionStorage(this);
+        extensionPanel = new ExtensionPanel(this, extensionStorage);
         bridge = new NativeBridge(getNoBackupFilesDir(), () -> exchange(NativeBridge.DRAIN, "", 0));
         privateSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         clearPrivateProfiles();
-        if (!bridge.start(getNoBackupFilesDir().getAbsolutePath(), incoming(getIntent()), testing)) {
+        if (!bridge.start(getNoBackupFilesDir().getAbsolutePath(), getCacheDir().getAbsolutePath(),
+                    incoming(getIntent()), testing)) {
             unavailable("Не удалось открыть профиль Vela.");
             return;
         }
@@ -263,6 +271,7 @@ public final class BrowserActivity extends ComponentActivity {
         if ("ready".equals(msg.optString("kind"))) {
             loaded = true;
             msg.put("privateSupported", privateSupported);
+            msg.put("isolatedScripts", ExtensionScripts.isolated());
         }
         shell.evaluateJavascript(
                 "window.__vela?.(JSON.parse(" + JSONObject.quote(msg.toString()) + "))", null);
@@ -327,6 +336,16 @@ public final class BrowserActivity extends ComponentActivity {
         });
     }
 
+    private boolean canUpdate() {
+        return !finishing && !paused && !pagePrivate && !testing;
+    }
+
+    private void updateStatus(String state) {
+        boolean stage =
+                "permissionNeeded".equals(state) || "installer".equals(state) || "installed".equals(state);
+        ui("installation", "status", stage ? state : "failed", "reason", state);
+    }
+
     private void host(JSONObject command) throws JSONException {
         long id = command.optLong("id");
         Tab tab = tabs.get(id);
@@ -355,6 +374,8 @@ public final class BrowserActivity extends ComponentActivity {
                 if (tab.secret == secret && bridge.allowed(url)) {
                     tab.loading = true;
                     tab.failed = false;
+                    if (!tab.secret)
+                        tab.extensions.visiting(tab.web, url, extensionScripts);
                     tab.web.loadUrl(url);
                 }
                 break;
@@ -403,6 +424,28 @@ public final class BrowserActivity extends ComponentActivity {
                 shell.clearCache(true);
                 ui("cache", "ok", true);
                 break;
+            case "extensionPanel":
+                if (!pagePrivate && !paused && extensionPanel.show(command)) {
+                    ui("extensions", "call", command.getLong("call"), "data", JSONObject.NULL);
+                } else {
+                    ui("extensions", "call", command.getLong("call"), "error",
+                            "Не удалось открыть окно. Проверьте пакет и версию WebView.");
+                }
+                break;
+            case "extensionForget":
+                extensionPanel.forget(command.getString("id"));
+                extensionStorage.forget(command.getString("id"));
+                break;
+            case "extensionScripts":
+                extensionScripts = command.getJSONArray("scripts");
+                filtering = command.optBoolean("filtering");
+                for (Tab guest : tabs.values())
+                    if (!guest.secret)
+                        guest.extensions.update(guest.web, extensionScripts);
+                break;
+            case "installApk":
+                appUpdate.begin(command.getString("tag"), command.getString("hash"));
+                break;
             case "downloads":
                 try {
                     startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
@@ -419,6 +462,8 @@ public final class BrowserActivity extends ComponentActivity {
         long id = layout.optLong("id");
         Tab next = tabs.get(id);
         pagePrivate = layout.optBoolean("private");
+        if (pagePrivate)
+            extensionPanel.close();
         if (next != null && pagePrivate != next.secret)
             next = null;
         boolean cover = layout.optBoolean("covered");
@@ -477,6 +522,7 @@ public final class BrowserActivity extends ComponentActivity {
         }
         if (tab.web == pickerOwner)
             finishPick(null);
+        tab.extensions.clear();
         tab.web.destroy();
         if (tab.secret && tabs.values().stream().noneMatch(other -> other.secret)) {
             String old = incognito;
@@ -494,9 +540,10 @@ public final class BrowserActivity extends ComponentActivity {
         final long id;
         final boolean secret;
         final WebView web;
+        final ExtensionScripts extensions = new ExtensionScripts(extensionStorage);
         boolean failed, loading = true, posted;
         long document;
-        String location = "";
+        volatile String location = "";
 
         Tab(long id, boolean secret) {
             this.id = id;
@@ -526,6 +573,8 @@ public final class BrowserActivity extends ComponentActivity {
             if (!secret && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 WebViewCompat.addDocumentStartJavaScript(web, watch, Collections.singleton("*"));
             }
+            if (!secret)
+                extensions.update(web, extensionScripts);
             web.setWebViewClient(new Site(this));
             web.setWebChromeClient(new Chrome(this));
             web.setDownloadListener(
@@ -604,8 +653,11 @@ public final class BrowserActivity extends ComponentActivity {
             if (!request.isForMainFrame())
                 return false;
             String url = request.getUrl().toString();
-            if (bridge.allowed(url))
+            if (bridge.allowed(url)) {
+                if (!tab.secret)
+                    tab.extensions.visiting(view, url, extensionScripts);
                 return false;
+            }
             if (shown == tab && request.hasGesture())
                 ui("toast", "message", "Vela открывает только веб-адреса HTTP и HTTPS.");
             return true;
@@ -619,6 +671,14 @@ public final class BrowserActivity extends ComponentActivity {
                 return blocked();
             if (request.isForMainFrame() && !bridge.allowed(uri.toString()))
                 return blocked();
+            if (!tab.secret && filtering
+                    && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
+                String ref = request.getRequestHeaders().get("Referer");
+                String origin = Uri.parse(ref != null ? ref : tab.location).getHost();
+                if (bridge.blocked(uri.toString(), origin == null ? "" : origin,
+                            ExtensionScripts.kind(request), request.getMethod()))
+                    return blocked();
+            }
             return null;
         }
         @Override
@@ -629,6 +689,8 @@ public final class BrowserActivity extends ComponentActivity {
         public void onPageFinished(WebView view, String url) {
             if (tabs.get(tab.id) != tab || !url.equals(view.getUrl()) || !bridge.allowed(url))
                 return;
+            if (!tab.secret)
+                tab.extensions.finish(view, extensionScripts);
             if (!tab.secret && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
                 view.evaluateJavascript(
                         "if (!Object.prototype.hasOwnProperty.call(window,'__velaField')) {" + watch + "}",
@@ -687,8 +749,15 @@ public final class BrowserActivity extends ComponentActivity {
             popup.getSettings().setAllowContentAccess(false);
             popup.getSettings().setAllowFileAccess(false);
             popup.getSettings().setBlockNetworkLoads(true);
+            Runnable dispose = popup::destroy;
             popup.setWebViewClient(new WebViewClient() {
                 boolean consumed;
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    shell.removeCallbacks(dispose);
+                    view.destroy();
+                    return true;
+                }
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
                     String url = request.getUrl().toString();
@@ -702,7 +771,7 @@ public final class BrowserActivity extends ComponentActivity {
             WebView.WebViewTransport transport = (WebView.WebViewTransport) result.obj;
             transport.setWebView(popup);
             result.sendToTarget();
-            shell.postDelayed(popup::destroy, 5000);
+            shell.postDelayed(dispose, 5000);
             return true;
         }
         @Override
@@ -856,6 +925,8 @@ public final class BrowserActivity extends ComponentActivity {
     @Override
     protected void onDestroy() {
         finishing = true;
+        if (extensionPanel != null)
+            extensionPanel.close();
         finishPick(null);
         closeMedia();
         for (long id : new ArrayList<>(tabs.keySet())) destroy(id);

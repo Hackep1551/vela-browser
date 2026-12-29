@@ -44,7 +44,7 @@ fn compare(data: &[u8], installed: &str) -> Option<ResultState> {
 }
 
 // Only public release metadata is read. No cookies, credentials or tab context.
-async fn latest() -> Option<ResultState> {
+pub(crate) async fn latest() -> Option<ResultState> {
     let client = Client::builder()
         .user_agent("Vela-Browser")
         .https_only(true)

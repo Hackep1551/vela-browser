@@ -1,4 +1,5 @@
 // Used only by the native binary. No remote document shares this webview.
+import { createExtensions } from './extensions.js';
 import { createUpdates } from './updates.js';
 import { createAssistant } from './assistant.js';
 import { createWallet } from './wallet.js';
@@ -394,7 +395,7 @@ export function createBrowser(api) {
     send('navigate', { id: t.uid, action });
   }
   function command(name, i, raw) {
-    if (wallet.command(name) || updates.command(name)) return true;
+    if (wallet.command(name) || updates.command(name) || extensions.command(name, raw)) return true;
     const t = active(),
       next = space().tabs;
     switch (name) {
@@ -548,6 +549,8 @@ export function createBrowser(api) {
   });
   const updates = createUpdates({
     send,
+    save: persist,
+    show: () => api.showPanel('help'),
     schedule,
     toast: api.toast,
     open: openTab,
@@ -555,14 +558,18 @@ export function createBrowser(api) {
       if (drawer.open && drawer.dataset.page === 'help') api.refreshPanel();
     },
   });
+  const extensions = createExtensions({ api, send });
   const wallet = createWallet({ send, schedule, api, saveProfile });
   window.__vela = (msg) => {
-    if (wallet.handle(msg) || ai.handle(msg)) return;
+    if (wallet.handle(msg) || ai.handle(msg) || extensions.handle(msg)) return;
     const t = lookup(msg.id);
     switch (msg.kind) {
       case 'closing':
         persist();
         send('flushed');
+        break;
+      case 'installation':
+        updates.installation(msg);
         break;
       case 'release':
         updates.receive(msg.result);
@@ -580,6 +587,7 @@ export function createBrowser(api) {
         }
         s.tor = msg.tor;
         updates.init(msg);
+        extensions.init(msg);
         wallet.init(msg);
         if (msg.url) {
           const p = realPage(msg.url);
