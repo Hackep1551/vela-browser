@@ -1,0 +1,31 @@
+# Compiled application and dependencies
+/node_modules/
+/browser/target/
+/browser/ui/vela.html
+/target/
+/dist/
+/.work/
+/*.html
+/Vela-SHA256.txt
+/*.app/
+/vela
+*.exe
+*.pdb
+*.zip
+*.tar.gz
+*.dmg
+__pycache__/
+
+# Machine-specific files
+.env
+.env.*
+*.dpapi
+*.key
+*.pfx
+*.pem
+*.log
+*.dmp
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

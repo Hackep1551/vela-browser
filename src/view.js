@@ -1,0 +1,227 @@
+import { $, $$, btn, icon, mark, esc, fav, avatar, mod, dateText, clock, themes, countTabs } from './kit.js';
+import {
+  state as s,
+  sites,
+  space,
+  active,
+  current,
+  engines,
+  privateMode,
+  isBookmarked,
+  groups,
+} from './model.js';
+
+export function tabImage(t, p) {
+  if (p.id !== 'home') {
+    if (t.loading) return '<span class="load-ring" aria-hidden="true"></span>';
+    if (t.error) return icon('TriangleAlert', 16);
+    if (t.icon && !t.priv)
+      return `<img width="17" height="17" class="siteicon" alt="" src="data:image/png;base64,${t.icon}">`;
+  }
+  return fav(t.priv ? 'private' : p.id, 18);
+}
+function tabList() {
+  const selected = active();
+  return `<div class="tablist" aria-label="Открытые вкладки">${space()
+    .tabs.map((t) => {
+      const p = current(t),
+        on = selected === t;
+      const title = (t.priv ? 'Приватно · ' : '') + p.title;
+      return `<div class="tab ${on ? 'selected' : ''} ${t.priv ? 'secret' : ''}" data-id="${t.uid}">
+    <button class="tabselect" data-do="tab:${t.uid}" aria-pressed="${on}" aria-label="${esc(title)}" title="${esc(title)}">
+    ${tabImage(t, p)}<span dir="auto">${esc(title)}</span></button>
+    ${btn('close:' + t.uid, 'X', 'Закрыть вкладку «' + title + '»', 'tabclose', 14)}
+  </div>`;
+    })
+    .join('')}</div>`;
+}
+const logo = () =>
+  `<button class="word" data-do="themes" title="Готовые стили" aria-label="Готовые стили">${mark(27)}</button>`;
+const collections = () =>
+  `<button class="collections" data-do="collections" title="Наборы вкладок" aria-label="Наборы вкладок">${icon('Layers', 17)}<span>Наборы</span></button>`;
+function side() {
+  return `<aside id="side" aria-label="Вкладки">
+  <div class="dockhead"><button class="dock-title" data-do="tabs">Вкладки <span>${space().tabs.length}</span></button>
+   ${btn('collapse', 'PanelLeftClose', 'Оставить только значки', 'collapse-side', 16)}
+   ${btn('mobile', 'X', 'Скрыть вкладки', 'leave-mobile', 16)}
+  </div>
+  ${tabList()}
+  <div class="dockend"><button data-do="new" class="new" aria-label="Новая вкладка" title="Новая вкладка · ${mod} T">${icon('Plus', 18)}<span>Новая вкладка</span></button>
+  ${btn('collapse', 'PanelLeftOpen', 'Показать названия вкладок', 'expand-side', 16)}</div>
+ </aside><button aria-label="Скрыть вкладки" data-do="mobile" class="shade"></button>`;
+}
+function top() {
+  return `<nav class="horizontal" aria-label="Вкладки">${logo()}
+ ${tabList()}${btn('new', 'Plus', 'Добавить вкладку', '', 19)}
+ <div class="grow"></div>${collections()}<span class="bar-sep"></span>${btn('tabs', 'ChevronDown', 'Все вкладки', 'alltabs', 17)}
+ </nav>`;
+}
+// Navigation callbacks can arrive while the user is entering another address.
+// Keep the address field and keyboard focus alive across progress/title events.
+export function syncNativeTools() {
+  const t = active(),
+    p = current(t),
+    bar = $('.toolbar');
+  if (!bar || p.id === 'home') return;
+  const input = $('#urlbar', bar),
+    editing = document.activeElement === input;
+  if (input.defaultValue !== p.url) {
+    const draft = editing ? input.value : null;
+    if (editing) input.value = draft;
+    input.defaultValue = p.url;
+    if (!editing) input.value = p.url;
+    const info = $('.urlinfo', bar);
+    if (!t.priv) info.innerHTML = icon(p.url.startsWith('http:') ? 'TriangleAlert' : 'Info', 15);
+    const star = $('[data-do="bookmark"]', bar);
+    if (star) {
+      const on = isBookmarked();
+      star.classList.toggle('lit', on);
+      star.title = on ? 'Убрать из закладок' : 'Добавить в закладки';
+      star.setAttribute('aria-label', star.title);
+    }
+  }
+  const forward = $('[data-do="forward"]', bar);
+  forward.disabled = !t.forward;
+  const refresh = $('.refresh', bar),
+    cmd = t.loading ? 'stop' : 'reload';
+  if (refresh.dataset.do !== cmd) {
+    refresh.dataset.do = cmd;
+    refresh.title = t.loading ? 'Остановить' : 'Обновить';
+    refresh.setAttribute('aria-label', refresh.title);
+    refresh.innerHTML = t.loading ? icon('X', 18) : icon('RotateCw', 16);
+  }
+}
+export function tools() {
+  const t = active(),
+    p = current(),
+    home = p.id === 'home',
+    priv = privateMode(),
+    topbar = s.layout === 'top';
+  return `<header class="toolbar" aria-label="Навигация">
+ ${topbar ? '' : logo() + btn('mobile', 'PanelLeft', 'Показать вкладки', 'mobilebtn')}
+ <div class="travel">
+ ${btn('flip', topbar ? 'PanelLeft' : 'PanelTop', topbar ? 'Вкладки сбоку' : 'Вкладки сверху', 'flip', 17)}
+ <span class="bar-sep"></span>
+ ${btn('back', 'ArrowLeft', 'Назад', '', 18, t.idx === 0 ? 'disabled' : '')}
+ ${btn('forward', 'ArrowRight', 'Вперёд', 'next', 18, !(t.idx === 0 ? t.stack.length > 1 : t.forward) ? 'disabled' : '')}
+ ${t.loading && !home ? btn('stop', 'X', 'Остановить', 'refresh', 18) : btn('reload', 'RotateCw', 'Обновить', 'refresh', 16)}
+ ${!home ? btn('home', 'House', 'На стартовую', 'go-home', 17) : ''}
+ </div>
+ <div class="address">
+ ${btn('info', priv ? 'EyeOff' : home ? 'SlidersHorizontal' : p.url.startsWith('http:') ? 'TriangleAlert' : 'Info', 'Сведения о странице', 'urlinfo', 15)}
+ <input autocomplete="off" autocapitalize="off" spellcheck="false" id="urlbar" value="${esc(home && priv ? 'vela://private' : p.url)}" aria-label="Адресная строка" maxlength="16384">
+ ${priv ? `<button data-do="privacy" class="private-tag">Приватно</button>` : home ? btn('bookmarks', 'Star', 'Закладки', '', 16) : btn('bookmark', 'Star', isBookmarked() ? 'Убрать из закладок' : 'Добавить в закладки', isBookmarked() ? 'lit' : '', 16)}
+ </div>
+ ${!home && t.zoom && t.zoom !== 1 ? `<button class="zoom-tag" data-do="actual" title="Вернуть масштаб 100%">${Math.round(t.zoom * 100)}%</button>` : ''}
+ <div class="extras">
+ ${!priv ? btn('assistant', 'Sparkles', 'Помощник Vela AI · ' + mod + ' ⇧ A', 'ai-tool', 19, 'aria-controls="assistant" aria-expanded="false"') : ''}
+ ${btn('privacy', priv ? 'EyeOff' : 'Shield', 'Приватность', 'shield', 20)}
+ ${btn('downloads', 'ArrowDownToLine', 'Загрузки', 'top-download', 18)}
+ ${topbar ? '' : collections()}
+ <button class="who" aria-label="Профиль и пространства" title="${esc(space().name)} · Сменить пространство" data-do="spaces">${avatar()}</button>
+ ${btn('menu', 'EllipsisVertical', 'Меню Vela', 'more', 20)}
+ </div></header>`;
+}
+export function chromeHTML() {
+  return (s.layout === 'top' ? top() : side()) + tools();
+}
+const hour = () => `<time class="hour">${clock()}</time>`;
+const date = () => `<div class="date">${dateText()}</div>`;
+const small = matchMedia('(max-width:380px)');
+const searchHint = () =>
+  small.matches ? 'Поиск или адрес сайта' : 'Поиск в ' + engines[s.settings.engine][0] + ' или адрес сайта';
+small.addEventListener('change', () => {
+  if ($('#query')) $('#query').placeholder = searchHint();
+});
+function search() {
+  return `<div class="home-search">
+   <button title="Поисковая система" aria-label="Поисковая система" class="engine" data-do="engine">${fav(s.settings.engine, 23)}${icon('ChevronDown', 14)}</button>
+   <input autocomplete="off" spellcheck="false" maxlength="1500" id="query" aria-label="Поиск или адрес" placeholder="${searchHint()}">
+   <button data-do="submit" class="enter" aria-label="Искать"><kbd>${mod} K</kbd>${icon('ArrowRight', 19)}</button>
+ </div>`;
+}
+function quick() {
+  if (!s.settings.shortcuts) return '';
+  return `<div class="quick" aria-label="Быстрый доступ" style="--items:${Math.min(s.quick.length + 1, 8)}">
+ ${s.quick.map((p, i) => `<button data-do="fast:${i}" title="${esc(p.title)}"><span class="tile">${fav(p.id, 28)}</span><span class="qname">${esc(p.name || sites[p.id]?.[0] || p.title)}</span></button>`).join('')}
+ ${s.quick.length < 8 ? `<button data-do="add" class="add" title="Добавить ярлык"><span class="tile">${icon('Plus', 24)}</span><span class="qname">Добавить</span></button>` : ''}
+ </div>`;
+}
+function studio() {
+  return `<div class="studio">
+ <div class="sky">${s.settings.calm || s.theme !== 'orbit' ? '' : `<div class="planet" aria-hidden="true"></div>`}
+ <div class="hello">${date()}<h1>Добро пожаловать</h1></div></div>
+ ${search()}
+ ${s.settings.shortcuts ? `<section><div class="sectionname"><h2>Быстрый доступ</h2>${btn('shortcuts', 'Pencil', 'Изменить ярлыки', '', 15)}</div>${quick()}</section>` : ''}
+ ${
+   s.settings.minimal
+     ? ''
+     : `<section class="sessionarea">
+ <div class="sectionname"><h2>Наборы вкладок</h2><button data-do="savegroup" class="linkbtn">${icon('Plus', 15)}Сохранить текущие</button></div>
+ <div class="sets">${groups
+   .map(
+     (g, i) => `<button class="set tint${i % 3}" data-do="group:${i}">
+ <div class="settop"><span class="seticon">${icon(g.icon, 17)}</span><strong>${esc(g.name)}</strong>${icon('ArrowUpRight', 16)}</div>
+ <div class="setbottom"><div>${g.items
+   .slice(0, 4)
+   .map((id) => `<span>${fav(typeof id === 'string' ? id : id.id, 15)}</span>`)
+   .join('')}</div><small>${countTabs(g.items.length)}</small></div>
+ </button>`
+   )
+   .join('')}</div></section>`
+ }
+ </div>`;
+}
+function themeButton() {
+  const t = themes[s.theme];
+  return `<button class="theme-pick" data-do="themes" title="Готовые стили">${icon(t.icon, 17)}<span>${t.title}</span>${icon('ChevronDown', 14)}</button>`;
+}
+const footer = () =>
+  `<div class="foot">${themeButton()}${btn('appearance', 'SlidersHorizontal', 'Оформление · F2', 'tune', 18)}</div>`;
+function homePage() {
+  if (s.start === 'sets')
+    return `<div class="orbithead">${hour()}</div><div class="homebody">${studio()}</div>${footer()}`;
+  const heading =
+    s.start === 'clock'
+      ? `<div class="timebox">${hour()}${date()}</div>`
+      : `<div class="largebrand">${mark(69)}<h1>Vela</h1></div>`;
+  const orbit =
+    s.theme === 'orbit' && !s.settings.calm ? '<div class="cosmos" aria-hidden="true"></div>' : '';
+  return `${s.start === 'brand' ? `<div class="dawntime">${hour()}${date()}</div>` : ''}
+ <div class="homebody"><div class="start">
+ ${orbit}${s.settings.minimal ? '' : heading}
+ ${search()}${quick()}
+ </div></div>${footer()}`;
+}
+function privatePage() {
+  return `<div class="homebody"><div class="start private-start">
+ <div class="secret-symbol">${icon('EyeOff', 34)}</div>
+ <h1>Приватная вкладка</h1>
+ <p>Vela не запишет посещения этой вкладки в историю и не восстановит её при запуске. Сайты видят ваш IP-адрес.</p>
+ ${search()}<button class="text-link" data-do="privacy">Параметры приватности ${icon('ChevronRight', 16)}</button>
+ </div></div>${footer()}`;
+}
+export function webPlaceholder() {
+  const t = active(),
+    p = current();
+  return `<div class="web-cover"><div class="state-icon">${t.error ? icon('WifiOff', 30) : fav(p.id, 29)}</div>
+ <h1>${t.error ? 'Страница недоступна' : esc(new URL(p.url).hostname)}</h1>
+ ${t.error ? `<p>${esc(t.error)}</p><div class="actions"><button class="primary" data-do="reload">${icon('RotateCw', 16)}Обновить</button><button class="second" data-do="home">На главную</button></div>` : ''}</div>`;
+}
+export function renderPage() {
+  const web = $('#web'),
+    home = current().id === 'home',
+    priv = privateMode();
+  web.className = [
+    home ? 'homepage' : 'destination',
+    priv ? 'private' : '',
+    s.settings.calm ? 'plain' : '',
+  ].join(' ');
+  const preview = !home && document.body.classList.contains('customizing');
+  if (preview) web.className = 'homepage' + (s.settings.calm ? ' plain' : '');
+  web.innerHTML = preview ? homePage() : home ? (priv ? privatePage() : homePage()) : webPlaceholder();
+}
+export function updateTime() {
+  $$('.hour').forEach((el) => (el.textContent = clock()));
+  $$('.date').forEach((el) => (el.textContent = dateText()));
+}

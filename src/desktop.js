@@ -1,0 +1,703 @@
+// Used only by the native binary. No remote document shares this webview.
+import { createUpdates } from './updates.js';
+import { createAssistant } from './assistant.js';
+import { $, esc, clock } from './kit.js';
+import {
+  state as s,
+  page,
+  active,
+  current,
+  privateMode,
+  space,
+  groups,
+  realPage,
+  createSpace,
+  tab,
+  newTab,
+} from './model.js';
+import { renderPage, tabImage, syncNativeTools } from './view.js';
+
+const send = (cmd, props = {}) => window.ipc.postMessage(JSON.stringify({ cmd, ...props }));
+const all = () => s.spaces.flatMap((sp) => sp.tabs);
+const lookup = (id) => all().find((t) => t.uid === id);
+const canAdd = (n = 1) => all().length + n <= 128;
+const key = 'vela-browser.v1';
+const list = (items, n) => (Array.isArray(items) ? items.slice(0, n) : []);
+function safeItem(source) {
+  const p = realPage(source?.url, source?.title);
+  if (!p) return null;
+  if (typeof source.name === 'string') p.name = source.name.slice(0, 32);
+  if (typeof source.time === 'string') p.time = source.time.slice(0, 14);
+  return p;
+}
+function readProfile() {
+  Object.assign(s, { windows: false, downloads: [], version: '', clearing: false });
+  Object.assign(s.settings, { savePasswords: true, restoreSession: false });
+  let data;
+  try {
+    data = JSON.parse(localStorage.getItem(key));
+  } catch {}
+  if (!data || typeof data !== 'object') return;
+  s.settings.restoreSession = data.restoreSession === true;
+  // v0.3 wrote false even before a choice. v0.4 asks for consent at each new login.
+  s.settings.savePasswords = data.passwordChoice !== 1 || data.savePasswords !== false;
+  s.history = list(data.history, 220).map(safeItem).filter(Boolean);
+  s.bookmarks = list(data.bookmarks, 2000).map(safeItem).filter(Boolean);
+  if (Array.isArray(data.quick)) s.quick = list(data.quick, 8).map(safeItem).filter(Boolean);
+  for (const group of list(data.groups, 60).reverse()) {
+    const items = list(group?.items, 80).map(safeItem).filter(Boolean);
+    if (items.length && typeof group.name === 'string')
+      groups.unshift({ name: group.name.slice(0, 32), icon: 'Folder', items, custom: true });
+  }
+  const spaces = list(data.spaces, 30);
+  let budget = 128 - Math.max(s.spaces.length, spaces.length);
+  for (const [i, sp] of spaces.entries()) {
+    if (!sp || typeof sp.name !== 'string') continue;
+    if (!s.spaces[i]) createSpace(sp.name.slice(0, 30));
+    if (!s.settings.restoreSession) continue;
+    const restored = list(sp.tabs, budget + 1)
+      .map((item) => (item === null ? page('home') : safeItem(item)))
+      .filter(Boolean);
+    if (!restored.length) continue;
+    budget -= restored.length - 1;
+    const tabs = restored.map((p) => tab(p));
+    Object.assign(s.spaces[i], { tabs, active: (tabs[sp.index] || tabs[0]).uid });
+  }
+  if (s.settings.restoreSession && Number.isSafeInteger(data.space) && s.spaces[data.space])
+    s.space = data.space;
+}
+
+function saveProfile() {
+  const { restoreSession, savePasswords } = s.settings;
+  const spaces = s.spaces.map((sp) => {
+    if (!restoreSession) return { name: sp.name };
+    const tabs = sp.tabs.filter((t) => !t.priv);
+    return {
+      name: sp.name,
+      index: Math.max(
+        0,
+        tabs.findIndex((t) => t.uid === sp.active)
+      ),
+      tabs: tabs.map((t) => (current(t).id === 'home' ? null : current(t))),
+    };
+  });
+  const data = {
+    spaces,
+    restoreSession,
+    savePasswords,
+    passwordChoice: 1,
+    space: restoreSession ? s.space : 0,
+    bookmarks: s.bookmarks.slice(0, 2000),
+    quick: s.quick,
+    groups: groups.filter((g) => g.custom),
+    history: s.history.slice(0, 220),
+  };
+  localStorage.setItem(key, JSON.stringify(data));
+}
+
+function abbreviated(p) {
+  return { url: p.url, title: p.title, id: p.id };
+}
+
+export function createBrowser(api) {
+  readProfile();
+  const web = $('#web'),
+    drawer = $('#drawer'),
+    modal = $('#modal'),
+    bar = document.createElement('div');
+  bar.className = 'load-line';
+  document.querySelector('#frame').append(bar);
+  let sessionReady = false,
+    lastFrame = '',
+    lastLayout = '',
+    waiting = false,
+    saveTimer,
+    dirty = false,
+    storageWarned = false,
+    activePreview = false,
+    paint = 0,
+    unloaded = false;
+  const repaintIds = new Set();
+  const persist = () => {
+    if (!dirty) return;
+    dirty = false;
+    try {
+      saveProfile();
+    } catch {
+      if (!storageWarned) {
+        storageWarned = true;
+        api.toast('Не удалось сохранить настройки на устройстве');
+      }
+    }
+  };
+  const save = () => {
+    dirty = true;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(persist, 180);
+  };
+  const webActive = () => current().id !== 'home';
+  function rect(x, y, w, h) {
+    const left = Math.max(0, Math.floor(x)),
+      top = Math.max(0, Math.floor(y));
+    return {
+      x: left,
+      y: top,
+      w: Math.max(1, Math.ceil(x + w) - left),
+      h: Math.max(1, Math.ceil(y + h) - top),
+    };
+  }
+  function masks() {
+    const areas = [];
+    if (drawer.open) {
+      // Clip the final destination, independent of the drawer spring's current transform.
+      areas.push(
+        rect(innerWidth - 12 - drawer.offsetWidth - 2, 10, drawer.offsetWidth + 5, drawer.offsetHeight + 4)
+      );
+    }
+    if (modal.open)
+      areas.push(
+        rect(
+          (innerWidth - modal.offsetWidth) / 2 - 3,
+          (innerHeight - modal.offsetHeight) / 2 - 3,
+          modal.offsetWidth + 6,
+          modal.offsetHeight + 6
+        )
+      );
+    const sug = $('#suggestions');
+    if (sug)
+      areas.push(rect(sug.offsetLeft - 3, sug.offsetTop - 3, sug.offsetWidth + 6, sug.offsetHeight + 6));
+    const snack = $('#snack.show');
+    if (snack)
+      areas.push(
+        rect(
+          (innerWidth - snack.offsetWidth) / 2 - 6,
+          innerHeight - snack.offsetHeight - 40,
+          snack.offsetWidth + 12,
+          snack.offsetHeight + 43
+        )
+      );
+    return areas;
+  }
+  function open(t, p) {
+    if (!p || p.id === 'home') return;
+    t.live = true;
+    t.error = null;
+    t.loading = true;
+    t.icon = null;
+    t.pending = p.url;
+    send('open', { id: t.uid, private: t.priv, url: p.url });
+  }
+  function surface() {
+    waiting = false;
+    if (unloaded || !sessionReady) return;
+    const t = active(),
+      live = webActive();
+    const skin = document.body.dataset.skin,
+      horizontal = s.layout === 'top';
+    if (lastFrame !== skin + horizontal) {
+      lastFrame = skin + horizontal;
+      send('frame', { skin, horizontal });
+    }
+    const preview = document.body.classList.contains('customizing') && live;
+    if (preview !== activePreview) {
+      activePreview = preview;
+      renderPage();
+    }
+    if (live && !t.live && !t.error) {
+      open(t, current());
+      queueTab(t);
+    }
+    bar.classList.toggle('running', live && !!t.loading && !t.error && !preview);
+    ai.sync();
+    updates.sync();
+    const shown = live && !preview && !s.mobile && !t.error && !ai.covers();
+    const layout = shown
+      ? {
+          id: t.uid,
+          area: rect(web.offsetLeft, web.offsetTop, web.offsetWidth, web.offsetHeight),
+          masks: masks(),
+        }
+      : { id: null };
+    layout.private = t.priv;
+    const fingerprint = JSON.stringify(layout);
+    if (fingerprint !== lastLayout) {
+      lastLayout = fingerprint;
+      send('show', { layout });
+    }
+  }
+  function schedule() {
+    if (!waiting) {
+      waiting = true;
+      queueMicrotask(surface);
+    }
+  }
+  const observer = new MutationObserver(schedule);
+  for (const el of [drawer, modal])
+    observer.observe(el, { attributes: true, attributeFilter: ['open', 'data-page'] });
+  observer.observe(document.body, { attributes: true, attributeFilter: ['class'], childList: true });
+  observer.observe($('#snack'), { attributes: true, attributeFilter: ['class'] });
+  const measure = new ResizeObserver(schedule);
+  for (const el of [drawer, modal, web, $('#snack')]) measure.observe(el);
+  window.addEventListener('resize', schedule);
+  window.addEventListener('pagehide', () => {
+    unloaded = true;
+    persist();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) persist();
+  });
+  document.addEventListener('input', schedule);
+  document.addEventListener('focusin', schedule);
+  document.addEventListener('click', () => {
+    schedule();
+    save();
+  });
+  document.addEventListener('submit', save);
+  document.addEventListener('change', (e) => {
+    if (e.target.dataset.pref === 'savePasswords') send('settings', { passwords: s.settings.savePasswords });
+    save();
+  });
+  function queueTab(t) {
+    repaintIds.add(t.uid);
+    if (!paint)
+      paint = requestAnimationFrame(() => {
+        paint = 0;
+        if (api.dragging()) {
+          setTimeout(() => queueTab(active()), 50);
+          return;
+        }
+        for (const id of repaintIds) {
+          const item = lookup(id),
+            el = $('.tab[data-id="' + id + '"] .tabselect');
+          if (!item || !el || current(item).id === 'home') continue;
+          const p = current(item),
+            label = (item.priv ? 'Приватно · ' : '') + p.title;
+          el.title = label;
+          el.setAttribute('aria-label', label);
+          el.innerHTML = tabImage(item, p) + '<span dir="auto">' + esc(label) + '</span>';
+          const close = el.nextElementSibling;
+          if (close) {
+            close.title = 'Закрыть вкладку «' + label + '»';
+            close.setAttribute('aria-label', close.title);
+          }
+        }
+        if (repaintIds.has(active().uid) && webActive()) syncNativeTools();
+        repaintIds.clear();
+      });
+  }
+  function state(msg, t) {
+    const p = realPage(msg.url, msg.title);
+    if (!p) return;
+    const old = t.stack[1],
+      previous = t.error;
+    if (old && new URL(old.url).origin !== new URL(p.url).origin) t.icon = null;
+    t.stack[1] = p;
+    t.loading = !!msg.loading;
+    t.error = msg.error || null;
+    t.back = !!msg.back;
+    t.forward = !!msg.forward;
+    if (!t.loading) t.pending = null;
+    if (!t.priv) {
+      if (msg.finished && !msg.error) {
+        const time = clock();
+        if (s.history[0]?.url === p.url) Object.assign(s.history[0], p, { time });
+        else s.history.unshift({ ...p, time });
+        s.history.length = Math.min(220, s.history.length);
+        t.lastVisit = s.history[0];
+        save();
+      } else if (t.lastVisit?.url === p.url && msg.title && t.lastVisit.title !== p.title) {
+        t.lastVisit.title = p.title;
+        save();
+      } else if (s.settings.restoreSession && old?.url !== p.url) save();
+    }
+    if (
+      t === active() &&
+      t.idx === 1 &&
+      (previous !== t.error || !old || new URL(old.url).hostname !== new URL(p.url).hostname) &&
+      !activePreview
+    )
+      renderPage();
+    queueTab(t);
+    schedule();
+  }
+  function navigate(p) {
+    const t = active();
+    if (!p) {
+      api.toast('Проверьте адрес. Нужен сайт HTTP или HTTPS.');
+      return;
+    }
+    api.dismissAll();
+    if (p.id === 'home') {
+      t.idx = 0;
+      api.render();
+      return;
+    }
+    if (t.live && t.idx === 1 && current(t).url === p.url) {
+      command('reload');
+      return;
+    }
+    const next = realPage(p.url, p.title);
+    if (!next) {
+      api.toast('Проверьте адрес сайта');
+      return;
+    }
+    if (!t.live) {
+      t.stack = [page('home'), next];
+      t.back = false;
+      t.forward = false;
+    }
+    t.idx = 1;
+    open(t, next);
+    api.render();
+  }
+  function navigation(action) {
+    const t = active();
+    if (action === 'back' && t.idx === 1 && !t.back) {
+      t.idx = 0;
+      api.render();
+      return;
+    }
+    if (action === 'forward' && t.idx === 0 && t.stack[1]) {
+      t.idx = 1;
+      api.render();
+      return;
+    }
+    if (t.idx === 0) {
+      if (action === 'reload') api.render();
+      return;
+    }
+    if (t.error && action === 'reload') {
+      if (!t.live) open(t, current());
+      else {
+        t.error = null;
+        t.loading = true;
+        send('navigate', { id: t.uid, action });
+      }
+      api.render('instant');
+      return;
+    }
+    if ((action === 'back' && !t.back) || (action === 'forward' && !t.forward)) return;
+    send('navigate', { id: t.uid, action });
+  }
+  function command(name, i, raw) {
+    if (updates.command(name)) return true;
+    const t = active(),
+      next = space().tabs;
+    switch (name) {
+      case 'item': {
+        const [g, n] = raw.split(':')[1].split('.').map(Number);
+        navigate(page(groups[g].items[n]));
+        break;
+      }
+      case 'delgroup':
+        if (groups[i]?.custom) {
+          groups.splice(i, 1);
+          api.render('instant');
+          api.refreshPanel();
+          save();
+        }
+        break;
+      case 'back':
+      case 'forward':
+      case 'reload':
+      case 'stop':
+        api.dismissAll();
+        navigation(name);
+        break;
+      case 'bookmark':
+        if (webActive()) return false;
+        api.showPanel('bookmarks');
+        break;
+      case 'new':
+      case 'restore':
+      case 'private':
+      case 'tab':
+      case 'close':
+        return false;
+      case 'previous':
+      case 'next': {
+        const idx = next.indexOf(t);
+        api.activate(next[(idx + (name === 'next' ? 1 : -1) + next.length) % next.length].uid);
+        break;
+      }
+      case 'actual':
+      case 'larger':
+      case 'smaller': {
+        if (!webActive()) break;
+        t.zoom =
+          name === 'actual'
+            ? 1
+            : Math.min(
+                3,
+                Math.max(0.3, Math.round(((t.zoom || 1) + (name === 'larger' ? 0.1 : -0.1)) * 10) / 10)
+              );
+        send('zoom', { id: t.uid, scale: t.zoom });
+        api.render('chrome');
+        api.refreshPanel();
+        break;
+      }
+      case 'assistant':
+      case 'aiSettings':
+        api.dismissAll();
+        ai.toggle(name === 'aiSettings');
+        break;
+      case 'launchTor':
+        api.dismissAll();
+        send('openTor');
+        break;
+      case 'getTor':
+        navigate(realPage('https://www.torproject.org/download/'));
+        break;
+      case 'engineDownloads':
+        api.dismissAll();
+        send('downloads');
+        break;
+      case 'eraseLogins':
+        if (!s.erasing && s.windows && drawer.open && drawer.dataset.page === 'forgetLogins') {
+          s.erasing = true;
+          api.refreshPanel();
+          send('clearSavedLogins');
+        }
+        break;
+      case 'flush':
+        if (!s.clearing) {
+          s.clearing = true;
+          api.refreshPanel();
+          send('clearCache');
+        }
+        break;
+      default:
+        return false;
+    }
+    return true;
+  }
+  function hotkey(name, shell = false) {
+    if (modal.open) return;
+    if (name === 'appearance' && drawer.open && drawer.dataset.page === 'appearance') {
+      api.action('dismiss');
+      return;
+    }
+    if (drawer.open) api.dismissAll();
+    if (
+      !shell &&
+      [
+        'address',
+        'search',
+        'assistant',
+        'appearance',
+        'settings',
+        'help',
+        'history',
+        'bookmarks',
+        'downloads',
+        'new',
+        'restore',
+        'private',
+        'close',
+      ].includes(name)
+    )
+      send('focus');
+    if (name === 'address' || name === 'search') {
+      api.focusSearch(name === 'address' || webActive());
+      return;
+    }
+    if (name === 'close') {
+      api.closeTab(active().uid);
+      return;
+    }
+    if (/^[1-9]$/.test(name)) {
+      const t = name === '9' ? space().tabs.at(-1) : space().tabs[Number(name) - 1];
+      if (t) api.activate(t.uid);
+      return;
+    }
+    api.action(name);
+  }
+  function openTab(url) {
+    const p = realPage(url);
+    if (!p || !canAdd() || privateMode()) return null;
+    api.dismissAll();
+    newTab(page('home'), false);
+    navigate(p);
+    return active().uid;
+  }
+  const ai = createAssistant({
+    send,
+    schedule,
+    toast: api.toast,
+    back: () => navigation('back'),
+    open: openTab,
+  });
+  const updates = createUpdates({
+    send,
+    schedule,
+    toast: api.toast,
+    open: openTab,
+    refresh: () => {
+      if (drawer.open && drawer.dataset.page === 'help') api.refreshPanel();
+    },
+  });
+  window.__vela = (msg) => {
+    if (ai.handle(msg)) return;
+    const t = lookup(msg.id);
+    switch (msg.kind) {
+      case 'closing':
+        persist();
+        send('flushed');
+        break;
+      case 'release':
+        updates.receive(msg.result);
+        break;
+      case 'ready':
+        sessionReady = true;
+        s.version = msg.version;
+        s.windows = msg.windows;
+        s.tor = msg.tor;
+        updates.init(msg);
+        send('settings', { passwords: s.settings.savePasswords });
+        if (msg.url) {
+          const p = realPage(msg.url);
+          if (p) {
+            if (webActive() && canAdd()) newTab();
+            navigate(p);
+          }
+        }
+        schedule();
+        break;
+      case 'state':
+        if (t) state(msg, t);
+        break;
+      case 'icon':
+        if (t && typeof msg.src === 'string' && /^[A-Za-z0-9+/]{1,87384}={0,2}$/.test(msg.src)) {
+          t.icon = msg.src;
+          queueTab(t);
+        }
+        break;
+      case 'focus':
+        if (!t || active() !== t || document.hasFocus()) break;
+        if (document.activeElement?.matches('#urlbar,#query')) document.activeElement.blur();
+        if (drawer.open || modal.open || $('#suggestions')) api.dismissAll();
+        break;
+      case 'popup': {
+        if (!t || t !== active()) break;
+        if (!canAdd()) {
+          api.toast('Закройте несколько вкладок');
+          break;
+        }
+        const p = realPage(msg.url);
+        if (!p) break;
+        newTab(p, t.priv);
+        if (msg.background) {
+          open(active(), p);
+          space().active = t.uid;
+        }
+        api.dismissAll();
+        api.render('tabs');
+        break;
+      }
+      case 'download':
+        s.downloads.unshift({ name: msg.name, time: clock(), ok: msg.ok });
+        s.downloads.length = Math.min(50, s.downloads.length);
+        api.toast(msg.ok ? 'Загружено · ' + msg.name : 'Загрузка прервана');
+        if (drawer.open && drawer.dataset.page === 'downloads') api.refreshPanel();
+        break;
+      case 'loginsCleared':
+        s.erasing = false;
+        if (drawer.open && drawer.dataset.page === 'forgetLogins') api.action('prevpanel');
+        api.toast(msg.ok ? 'Сохранённые пароли Vela удалены' : 'Не удалось удалить сохранённые пароли');
+        break;
+      case 'cache':
+        s.clearing = false;
+        api.refreshPanel();
+        api.toast(msg.ok ? 'Кэш сайтов очищен' : 'Не удалось очистить кэш');
+        break;
+      case 'error':
+        if (t) {
+          t.live = false;
+          t.loading = false;
+          t.error = msg.message;
+          queueTab(t);
+          if (t === active() && webActive()) {
+            renderPage();
+            schedule();
+          }
+        }
+        break;
+      case 'toast':
+        api.toast(msg.message);
+        break;
+      case 'key':
+        hotkey(msg.name, msg.shell);
+        break;
+      case 'checked':
+        window.dispatchEvent(new CustomEvent('vela-check', { detail: msg.ok }));
+        break;
+    }
+  };
+  function saveGroup(name) {
+    const pages = new Map();
+    for (const t of space().tabs)
+      if (!t.priv && current(t).id !== 'home') pages.set(current(t).url, abbreviated(current(t)));
+    if (!pages.size) return 'Сначала откройте хотя бы один сайт в обычной вкладке.';
+    if (pages.size > 80) return 'В один набор можно сохранить до 80 адресов.';
+    if (groups.filter((g) => g.custom).length >= 60) return 'Сначала удалите один из сохранённых наборов.';
+    groups.unshift({ name, items: [...pages.values()], icon: 'Folder', custom: true });
+    save();
+  }
+  function close(t) {
+    if (!t) return;
+    if (t.live) send('close', { id: t.uid });
+    t.live = false;
+    t.error = null;
+    t.icon = null;
+    t.loading = false;
+    t.back = false;
+    t.forward = false;
+    t.zoom = 1;
+  }
+  function keyboard(e) {
+    const control = e.ctrlKey || e.metaKey;
+    if (e.altKey && e.ctrlKey) return false;
+    const shortcuts = {
+      KeyA: e.shiftKey ? 'assistant' : null,
+      KeyH: 'history',
+      KeyJ: 'downloads',
+      KeyR: 'reload',
+      KeyE: 'address',
+      KeyN: e.shiftKey ? 'private' : null,
+      KeyB: e.shiftKey ? 'bookmarks' : null,
+      PageUp: 'previous',
+      PageDown: 'next',
+      Tab: e.shiftKey ? 'previous' : 'next',
+      Equal: 'larger',
+      Minus: 'smaller',
+      Digit0: 'actual',
+    };
+    const cmd = control
+      ? shortcuts[e.code] || (/^Digit[1-9]$/.test(e.code) ? e.code.slice(-1) : null)
+      : e.key === 'F5'
+        ? 'reload'
+        : e.key === 'F6'
+          ? 'address'
+          : e.altKey && e.key === 'Home'
+            ? 'home'
+            : null;
+    if (!cmd) return false;
+    e.preventDefault();
+    hotkey(cmd, true);
+    return true;
+  }
+  send('ready');
+  return {
+    command,
+    navigate,
+    saveGroup,
+    keyboard,
+    close,
+    update: () => {
+      schedule();
+      save();
+    },
+    schedule,
+    canAdd,
+  };
+}

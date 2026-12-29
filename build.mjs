@@ -1,0 +1,168 @@
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { build } from 'esbuild';
+import * as Lucide from 'lucide';
+import * as brands from 'simple-icons';
+import { fileURLToPath } from 'node:url';
+process.chdir(path.dirname(fileURLToPath(import.meta.url)));
+const read = (p) => fs.readFileSync(p, 'utf8');
+const data = (file, type = 'image/webp') =>
+  'data:' + type + ';base64,' + fs.readFileSync(file).toString('base64');
+const symbols = {};
+const icons = [
+  'Aperture',
+  'ArrowDown',
+  'ArrowDownToLine',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowUpRight',
+  'AudioLines',
+  'Bookmark',
+  'BriefcaseBusiness',
+  'Check',
+  'ChevronDown',
+  'ChevronLeft',
+  'ChevronRight',
+  'CircleCheck',
+  'CircleMinus',
+  'CircleX',
+  'Clock3',
+  'CodeXml',
+  'Database',
+  'EllipsisVertical',
+  'ExternalLink',
+  'EyeOff',
+  'Feather',
+  'FileText',
+  'Folder',
+  'FolderOpen',
+  'FolderPlus',
+  'GalleryHorizontalEnd',
+  'GalleryVerticalEnd',
+  'Globe',
+  'History',
+  'House',
+  'Info',
+  'KeyRound',
+  'Layers',
+  'LayoutGrid',
+  'LockKeyhole',
+  'Minus',
+  'Moon',
+  'Mountain',
+  'MousePointer2',
+  'Orbit',
+  'Palette',
+  'PanelLeft',
+  'PanelLeftClose',
+  'PanelLeftOpen',
+  'PanelRightClose',
+  'PanelTop',
+  'Paperclip',
+  'Pencil',
+  'Plus',
+  'RotateCw',
+  'Search',
+  'Settings',
+  'Settings2',
+  'Shield',
+  'SlidersHorizontal',
+  'Sparkles',
+  'Square',
+  'SquarePen',
+  'Star',
+  'StarOff',
+  'Sun',
+  'Trash2',
+  'TriangleAlert',
+  'Undo2',
+  'UserRound',
+  'WifiOff',
+  'X',
+];
+for (const name of icons) {
+  if (!Lucide[name]) throw new Error('Unknown icon ' + name);
+  symbols[name] = Lucide[name]
+    .map(
+      ([t, a]) =>
+        '<' +
+        t +
+        ' ' +
+        Object.entries(a)
+          .map(([k, v]) => k + '="' + v + '"')
+          .join(' ') +
+        '/>'
+    )
+    .join('');
+}
+const logos = {};
+for (const key of 'Github Figma Youtube Rust Spotify Telegram Notion Discord Gmail Duckduckgo Google Googledrive Dribbble Unsplash Linear Vercel Mdnwebdocs Reddit Pinterest Behance Twitch Wikipedia Dropbox'.split(
+  ' '
+)) {
+  const b = brands['si' + key];
+  if (b) logos[key.toLowerCase()] = [b.path, '#' + b.hex];
+}
+const themes = ['north', 'dawn', 'orbit'];
+const assets = {},
+  thumbs = {};
+for (const t of themes) {
+  assets[t] = data('assets/' + t + '.webp');
+  const preview = 'assets/' + t + '-thumb.webp';
+  thumbs[t] = fs.existsSync(preview) ? data(preview) : assets[t];
+}
+let fonts = '',
+  credits = '';
+for (const font of ['inter', 'manrope', 'onest']) {
+  const folder = 'node_modules/@fontsource-variable/' + font + '/';
+  for (const part of ['latin', 'cyrillic']) {
+    const url = data(folder + 'files/' + font + '-' + part + '-wght-normal.woff2', 'font/woff2');
+    fonts +=
+      '@font-face{font-family:' +
+      font +
+      ';font-weight:100 900;font-style:normal;font-display:swap;src:url(' +
+      url +
+      ') format("woff2");' +
+      (part === 'cyrillic' ? 'unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116;' : '') +
+      '}\n';
+  }
+  credits += font + '\n' + read(folder + 'LICENSE') + '\n';
+}
+credits +=
+  read('node_modules/lucide/LICENSE') +
+  '\nSimple Icons\n' +
+  read('node_modules/simple-icons/LICENSE.md') +
+  '\n' +
+  read('node_modules/simple-icons/DISCLAIMER.md');
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/Third-party.txt', credits);
+const nativeScript = (
+  await build({
+    entryPoints: ['src/main.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    target: ['es2020'],
+    charset: 'utf8',
+    minify: true,
+  })
+).outputFiles[0].text;
+const nativeWindow = read('src/window.html')
+  .replace('/*FONTS*/', () => fonts)
+  .replace(
+    '/*THEME*/',
+    () =>
+      read('src/style.css') + '\n' + read('browser/ui/browser.css') + '\n' + read('browser/ui/assistant.css')
+  )
+  .replace('/*DATA*/', () => `const LIB=${JSON.stringify({ symbols, logos, assets, thumbs })};`)
+  .replace('/*BUNDLE*/', () => nativeScript.replace(/<\/script/gi, '<\\/script'))
+  .replace('/*CREDITS*/', () => credits.replaceAll('--', '—'));
+// Only the bundled interface script may run in the privileged document.
+const program = nativeWindow.match(/<script>([\s\S]+?)<\/script>/)[1].replace(/\r\n?/g, '\n');
+const hash = createHash('sha256').update(program, 'utf8').digest('base64');
+fs.writeFileSync(
+  'browser/ui/vela.html',
+  nativeWindow.replace("script-src 'unsafe-inline'", "script-src 'sha256-" + hash + "'")
+);
+console.log('Browser UI · ' + Math.round(Buffer.byteLength(nativeWindow) / 1024) + ' KiB');

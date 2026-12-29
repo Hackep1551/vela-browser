@@ -1,0 +1,579 @@
+#[cfg(windows)]
+use crate::windows_host;
+use crate::{
+    engine::{self, Engines, Host},
+    protocol::{Command, Id, Layout, MAX_TABS, Navigation, VERSION, web_url},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tao::event_loop::EventLoopProxy;
+use wry::{WebContext, WebView};
+
+pub type Tx = EventLoopProxy<Message>;
+pub fn send(proxy: &Tx, message: Message) {
+    let _ = proxy.send_event(message);
+}
+
+#[derive(Debug)]
+pub enum Message {
+    Command(Command),
+    Page(u64, Signal),
+    Warm,
+    Release(crate::updates::ResultState),
+    Cleared { logins: bool, ok: bool },
+    TestResult(bool),
+    Assistant(crate::assistant::Event),
+    Guide(crate::guide::Event),
+}
+#[derive(Debug)]
+pub enum Signal {
+    Starting,
+    Changed,
+    Finished(Option<&'static str>),
+    Blocked,
+    #[cfg(any(windows, target_os = "linux"))]
+    Canceled,
+    Title(String),
+    #[cfg(windows)]
+    Icon(String),
+    Popup(String, bool),
+    Download(String, bool),
+    Key(&'static str),
+    #[cfg(any(windows, target_os = "linux"))]
+    Focus,
+    #[cfg(any(windows, target_os = "linux"))]
+    Crashed,
+}
+
+struct Guest {
+    key: u64, // unique to this renderer, even if a closed tab ID is reused
+    view: WebView,
+    private: bool,
+    url: String,
+    title: String,
+    loading: bool,
+    error: Option<&'static str>,
+    last: Option<Value>,
+    last_popup: Option<Instant>,
+}
+impl Guest {
+    fn snapshot(&self, id: Id) -> Value {
+        json!({"kind":"state","id":id,"url":self.url,"title":self.title,"loading":self.loading,
+            "error":self.error,"back":self.view.can_go_back().unwrap_or(false),
+            "forward":self.view.can_go_forward().unwrap_or(false)})
+    }
+    fn refresh_address(&mut self) {
+        if let Some(url) = self.view.url().ok().and_then(|s| web_url(&s)) {
+            self.url = url;
+        }
+    }
+}
+
+fn guide_page<'a>(
+    guests: &'a HashMap<Id, Guest>,
+    visible: Option<Id>,
+    layout: &Layout,
+) -> Option<crate::guide::Page<'a>> {
+    let id = visible?;
+    let g = guests.get(&id)?;
+    if layout.private
+        || layout.id != visible
+        || !layout.masks.is_empty()
+        || g.private
+        || g.loading
+        || g.error.is_some()
+    {
+        return None;
+    }
+    Some(crate::guide::Page {
+        id,
+        key: g.key,
+        view: &g.view,
+    })
+}
+
+pub struct Browser {
+    pub ui: WebView,
+    guests: HashMap<Id, Guest>,
+    spare: Option<Guest>,
+    engines: Engines,
+    _interface: WebContext,
+    pub host: Host,
+    tx: Tx,
+    generation: u64,
+    placement: Layout,
+    visible: Option<Id>,
+    startup: Option<String>,
+    testing: bool,
+    passwords: bool,
+    ready: bool,
+    checking_updates: bool,
+    assistant: crate::assistant::Assistant,
+    guide: crate::guide::Driver,
+}
+impl Browser {
+    pub fn new(
+        host: Host,
+        ui: WebView,
+        interface: WebContext,
+        root: PathBuf,
+        tx: Tx,
+        startup: Option<String>,
+        testing: bool,
+    ) -> Self {
+        Self {
+            host,
+            ui,
+            tx,
+            engines: Engines::new(root.join("Sites")),
+            guide: crate::guide::Driver::default(),
+            assistant: crate::assistant::Assistant::new(root, testing || cfg!(feature = "ui-test")),
+            _interface: interface,
+            guests: HashMap::new(),
+            spare: None,
+            placement: Layout::default(),
+            visible: None,
+            startup,
+            testing,
+            ready: false,
+            checking_updates: false,
+            passwords: cfg!(windows),
+            generation: 0,
+        }
+    }
+    pub fn ready(&mut self) {
+        if self.ready {
+            self.guide.reset(None, false);
+            self.guests.clear();
+            self.visible = None;
+            self.placement = Layout::default();
+            self.host.window.set_title("Vela");
+        }
+        self.assistant.cancel();
+        self.ready = true;
+        let url = self.startup.take();
+        self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"tor":crate::tor::available(),"url":url}));
+        self.push(self.assistant.status());
+        if !self.testing || cfg!(target_os = "linux") {
+            self.host.window.set_visible(true);
+            let _ = self.ui.focus();
+        }
+        // One empty, hidden controller removes environment startup from first navigation.
+        send(&self.tx, Message::Warm);
+    }
+    pub fn resize(&mut self) {
+        let area = self.host.full();
+        if area.w > 1 && area.h > 1 {
+            let _ = self.ui.set_bounds(area.rect());
+            self.arrange(self.placement.clone(), true);
+        }
+    }
+    pub fn visible_view(&self) -> Option<&WebView> {
+        self.visible
+            .and_then(|id| self.guests.get(&id))
+            .map(|g| &g.view)
+    }
+    pub fn sender(&self) -> Tx {
+        self.tx.clone()
+    }
+    pub fn page_count(&self) -> usize {
+        self.guests.len()
+    }
+    pub fn push(&self, event: Value) {
+        // JSON is serialized as data. Never interpolate page-controlled strings as code.
+        let script = format!("window.__vela?.({event})");
+        let _ = self.ui.evaluate_script(&script);
+    }
+    fn error(&self, id: Id, message: &str) {
+        self.push(json!({"kind":"error","id":id,"message":message}));
+    }
+    fn toast(&self, message: &str) {
+        self.push(json!({"kind":"toast","message":message}));
+    }
+    fn build(&mut self, private: bool) -> engine::Result<Guest> {
+        self.generation += 1;
+        let key = self.generation;
+        let view = self
+            .engines
+            .make(&self.host, &self.tx, key, private, self.passwords)?;
+        Ok(Guest {
+            view,
+            key,
+            private,
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            error: None,
+            last: None,
+            last_popup: None,
+        })
+    }
+    fn open(&mut self, id: Id, url: &str, private: bool) {
+        let Some(url) = web_url(url) else {
+            self.error(id, "Проверьте адрес сайта. Нужен HTTP или HTTPS.");
+            return;
+        };
+        if let Some(tab) = self.guests.get(&id) {
+            if tab.private != private {
+                self.error(id, "Для смены режима откройте новую вкладку.");
+                return;
+            }
+        } else {
+            if self.guests.len() >= MAX_TABS {
+                self.error(id, "Закройте несколько вкладок и повторите попытку.");
+                return;
+            }
+            let result = if private {
+                self.build(true)
+            } else {
+                self.spare
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| self.build(false))
+            };
+            let mut guest = match result {
+                Ok(g) => g,
+                Err(err) => {
+                    eprintln!("Cannot create tab: {err}");
+                    self.error(id,if private{"Приватный режим недоступен в этой версии движка."}else{"Не удалось запустить страницу. Проверьте установку системного веб-движка."});
+                    return;
+                }
+            };
+            guest.url = url.clone();
+            self.guests.insert(id, guest);
+        }
+        let tab = self.guests.get_mut(&id).expect("created tab");
+        tab.error = None;
+        tab.loading = true;
+        if tab.view.load_url(&url).is_err() {
+            tab.loading = false;
+            self.error(id, "Не удалось открыть адрес.");
+            return;
+        }
+        self.emit_state(id, false);
+        if self.placement.id == Some(id) && self.visible != Some(id) {
+            self.arrange(self.placement.clone(), true)
+        }
+    }
+    fn navigate(&mut self, id: Id, action: Navigation) {
+        let Some(tab) = self.guests.get_mut(&id) else {
+            return;
+        };
+        let result = match action {
+            Navigation::Back => tab.view.go_back(),
+            Navigation::Forward => tab.view.go_forward(),
+            Navigation::Reload => tab.view.reload(),
+            Navigation::Stop => {
+                engine::stop(&tab.view);
+                tab.loading = false;
+                Ok(())
+            }
+        };
+        if result.is_err() {
+            self.toast("Команда перехода недоступна");
+        }
+        self.emit_state(id, false);
+    }
+    fn native_title(&self) {
+        let text = self
+            .placement
+            .id
+            .and_then(|id| self.guests.get(&id))
+            .map(|t| {
+                if t.private {
+                    "Приватная вкладка · Vela".to_owned()
+                } else if t.title.is_empty() {
+                    "Vela".to_owned()
+                } else {
+                    format!("{} · Vela", t.title)
+                }
+            })
+            .unwrap_or_else(|| "Vela".to_owned());
+        self.host.window.set_title(&text);
+    }
+    fn arrange(&mut self, layout: Layout, force: bool) {
+        if !force && layout == self.placement && self.visible == layout.id {
+            return;
+        }
+        let old = self.visible;
+        if old != layout.id || layout.private {
+            let view = old.and_then(|id| self.guests.get(&id)).map(|g| &g.view);
+            if let Some(m) = self.guide.reset(view, false) {
+                self.push(m)
+            }
+        }
+        if let Some(id) = old
+            && Some(id) != layout.id
+            && let Some(g) = self.guests.get(&id)
+        {
+            let _ = g.view.set_visible(false);
+            self.visible = None;
+        }
+        if layout.private {
+            self.assistant.cancel();
+        }
+        self.placement = layout;
+        if let Some(id) = self.placement.id
+            && let Some(tab) = self.guests.get(&id)
+        {
+            let show = engine::place(&tab.view, &self.placement, self.host.window.scale_factor());
+            if show && self.visible != Some(id) {
+                let _ = tab.view.set_visible(true);
+                if self.placement.masks.is_empty() {
+                    let _ = tab.view.focus();
+                }
+                self.visible = Some(id);
+            } else if !show {
+                let _ = tab.view.set_visible(false);
+                self.visible = None;
+            }
+        }
+        if old != self.visible {
+            if self.visible.is_none() {
+                let _ = self.ui.focus();
+            }
+            self.native_title();
+        }
+    }
+    fn emit_state(&mut self, id: Id, finished: bool) {
+        let Some(g) = self.guests.get_mut(&id) else {
+            return;
+        };
+        let mut now = g.snapshot(id);
+        if !finished && g.last.as_ref() == Some(&now) {
+            return;
+        }
+        g.last = Some(now.clone());
+        now["finished"] = json!(finished);
+        self.push(now);
+        if self.visible == Some(id) {
+            self.native_title();
+        }
+    }
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Open { id, url, private } => self.open(id, &url, private),
+            Command::Close { id } => {
+                if self.visible == Some(id) {
+                    self.arrange(Layout::default(), false);
+                }
+                self.guests.remove(&id);
+            }
+            Command::Show { layout } => self.arrange(layout, false),
+            Command::Navigate { id, action } => self.navigate(id, action),
+            Command::Zoom { id, scale } => {
+                if let Some(g) = self.guests.get(&id) {
+                    let _ = g.view.zoom(scale);
+                }
+            }
+            Command::Focus {} => {
+                let _ = self.ui.focus();
+            }
+            Command::Settings { passwords } => {
+                self.passwords = passwords && cfg!(windows);
+                #[cfg(windows)]
+                for guest in self
+                    .guests
+                    .values()
+                    .chain(self.spare.iter())
+                    .filter(|t| !t.private)
+                {
+                    if windows_host::passwords(&guest.view, self.passwords).is_err() {
+                        self.toast("Эта версия WebView2 не поддерживает сохранение паролей");
+                        break;
+                    }
+                }
+            }
+            action @ (Command::ClearCache {} | Command::ClearSavedLogins {}) => {
+                let logins = matches!(action, Command::ClearSavedLogins {});
+                #[cfg(windows)]
+                {
+                    if self.spare.is_none() && !self.guests.values().any(|g| !g.private) {
+                        self.spare = self.build(false).ok();
+                    }
+                    let target = self
+                        .guests
+                        .values()
+                        .chain(self.spare.iter())
+                        .find(|g| !g.private);
+                    let started = target.is_some_and(|g| {
+                        windows_host::clear_data(&g.view, &self.tx, logins).is_ok()
+                    });
+                    if !started {
+                        send(&self.tx, Message::Cleared { logins, ok: false });
+                    }
+                }
+                #[cfg(not(windows))]
+                send(&self.tx, Message::Cleared { logins, ok: false });
+            }
+            Command::Guide { request } => {
+                let page = guide_page(&self.guests, self.visible, &self.placement);
+                if let Some(reply) = self.guide.request(request, page, &self.tx) {
+                    self.push(reply)
+                }
+            }
+            Command::Assistant { request } => {
+                let private = self.placement.private
+                    || self
+                        .visible
+                        .and_then(|id| self.guests.get(&id))
+                        .is_some_and(|t| t.private);
+                if let Some(event) = self.assistant.request(*request, &self.tx, private) {
+                    self.push(event)
+                }
+            }
+            Command::CheckUpdates {} => {
+                if !self.checking_updates {
+                    self.checking_updates = true;
+                    crate::updates::start(&self.tx, self.testing || cfg!(feature = "ui-test"));
+                }
+            }
+            Command::OpenTor {} => {
+                if !self.testing && crate::tor::launch().is_ok() {
+                    self.toast("Tor Browser запускается в отдельном окне");
+                } else {
+                    self.toast(
+                        "Tor Browser не запущен. Вкладки Vela используют обычное соединение.",
+                    );
+                }
+            }
+            Command::Downloads {} => {
+                #[cfg(windows)]
+                if let Some(view) = self.visible_view()
+                    && windows_host::downloads(view).is_ok()
+                {
+                    return;
+                }
+                self.toast("Откройте сайт, чтобы показать загрузки движка");
+            }
+            Command::Frame { skin, horizontal } => {
+                #[cfg(windows)]
+                windows_host::theme(&self.host.window, skin, horizontal);
+                #[cfg(not(windows))]
+                let _ = (skin, horizontal);
+            }
+            Command::Ready {} | Command::Flushed {} | Command::Check { .. } => {}
+        }
+    }
+    fn page(&mut self, key: u64, signal: Signal) {
+        let Some((&id, g)) = self.guests.iter_mut().find(|(_, guest)| guest.key == key) else {
+            return;
+        };
+        let shown = self.visible == Some(id);
+        let mut finished = false;
+        match signal {
+            Signal::Starting => {
+                if shown && let Some(msg) = self.guide.reset(Some(&g.view), true) {
+                    let _ = self.ui.evaluate_script(&format!("window.__vela?.({msg})"));
+                }
+                g.loading = true;
+                g.error = None;
+            }
+            Signal::Changed => g.refresh_address(),
+            #[cfg(any(windows, target_os = "linux"))]
+            Signal::Canceled => {
+                g.loading = false;
+                g.refresh_address();
+            }
+            Signal::Finished(err) => {
+                g.refresh_address();
+                g.loading = false;
+                g.error = err;
+                finished = err.is_none();
+            }
+            Signal::Title(name) => g.title = name,
+            #[cfg(windows)]
+            Signal::Icon(image) => {
+                self.push(json!({"kind":"icon","id":id,"src":image}));
+                return;
+            }
+            Signal::Key(name) => {
+                if shown {
+                    self.push(json!({"kind":"key","name":name}));
+                }
+                return;
+            }
+            Signal::Blocked => {
+                if shown {
+                    self.toast("Поддерживаются ссылки HTTP и HTTPS");
+                }
+                return;
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            Signal::Focus => {
+                if shown {
+                    self.push(json!({"kind":"focus","id":id}));
+                }
+                return;
+            }
+            Signal::Download(name, ok) => {
+                if !g.private {
+                    self.push(json!({"kind":"download","name":name,"ok":ok}));
+                }
+                return;
+            }
+            Signal::Popup(url, background) => {
+                if !shown
+                    || g.last_popup
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
+                {
+                    return;
+                }
+                g.last_popup = Some(Instant::now());
+                self.push(json!({"kind":"popup","id":id,"url":url,"background":background}));
+                return;
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            Signal::Crashed => {
+                self.guests.remove(&id);
+                if shown {
+                    self.visible = None
+                }
+                self.error(id, "Страница перестала отвечать. Откройте её заново.");
+                return;
+            }
+        }
+        self.emit_state(id, finished)
+    }
+    pub fn event(&mut self, event: Message) {
+        match event {
+            Message::Command(c) => self.command(c),
+            Message::Page(0, Signal::Key(name)) => {
+                self.push(json!({"kind":"key","name":name,"shell":!cfg!(target_os="macos")}))
+            }
+            Message::Page(key, signal) => self.page(key, signal),
+            Message::Release(result) => {
+                self.checking_updates = false;
+                self.push(json!({"kind":"release", "result":result}));
+            }
+            Message::Warm => {
+                if self.spare.is_none() && self.guests.is_empty() {
+                    self.spare = self.build(false).ok();
+                }
+            }
+            Message::Guide(event) => {
+                let page = guide_page(&self.guests, self.visible, &self.placement);
+                if let Some(reply) = self.guide.event(event, page) {
+                    self.push(reply)
+                }
+            }
+            Message::Assistant(event) => {
+                if let Some(reply) = self.assistant.event(event) {
+                    self.push(reply)
+                }
+            }
+            Message::Cleared { logins, ok } => {
+                self.push(json!({"kind":if logins{"loginsCleared"}else{"cache"},"ok":ok}))
+            }
+            Message::TestResult(ok) => {
+                if self.testing {
+                    self.push(json!({"kind":"checked","ok":ok}));
+                }
+            }
+        }
+    }
+}
