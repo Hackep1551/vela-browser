@@ -1,5 +1,5 @@
 async function check(
-  { online, extensions, base, restarting, linux, windows, search, localModel, localSite },
+  { online, tor, proxy, extensions, base, restarting, linux, windows, search, localModel, localSite },
   assistantCheck,
   walletCheck,
   extensionCheck
@@ -101,8 +101,66 @@ async function check(
       return;
     }
     await wait(() => $('#query') && $('.horizontal'), 'new tab');
+    assert(count() === 0 && !$('.foot,.sets,.quick'), 'empty start');
+    click('new');
+    assert(count() === 1 && !!selected(), 'visible tab on plus');
+    click('close:' + selected());
+    assert(count() === 0 && $('#query'), 'last close leaves start without a tab');
+    $('#snack')?.classList.remove('show');
+    click('new');
     assert(count() === 1, 'initial tabs');
     const first = selected();
+    if (proxy) {
+      click('privacy');
+      const input = $('#proxy-address');
+      input.closest('details').open = true;
+      input.value = base;
+      input.form.requestSubmit();
+      await wait(() => $('.route-status.ready'), 'proxy ready');
+      const destination = 'http://retry.vela.example/';
+      enter(destination, '#query');
+      await wait(() => $('.web-cover .actions'), 'failed protected navigation', 10500);
+      assert(addr() === destination && !$('.protected-start'), 'keep protected URL on failure');
+      send('proxy refused, retry available');
+      await checked('proxy-retry');
+      click('reload');
+      await complete('Proxy fixture loaded');
+      assert(addr() === destination, 'retry opened intended protected address');
+      assert(!JSON.stringify(localStorage).includes('retry.vela.example'), 'persisted protected URL');
+      click('privacy');
+      click('endRoute');
+      assert(count() === 1 && selected() === first, 'closed proxy session');
+      send('pass');
+      return;
+    }
+    if (tor) {
+      click('menu');
+      click('protected');
+      await wait(() => $('.route-status.ready,.route-status.error'), 'connect', 125000);
+      assert($('.route-status.ready'), 'Tor bootstrap');
+      send('Tor network ready');
+      click('checkRoute');
+      await wait(
+        () =>
+          !$('.load-line.running') &&
+          !$('.tab.selected .load-ring') &&
+          (label().includes('Tor') || $('.web-cover .actions')),
+        'page loaded',
+        65000
+      );
+      if ($('.web-cover .actions')) throw Error('Route check ' + $('.web-cover p').textContent);
+      await wait(() => /Congratulations|Поздравляем/i.test(label()), 'Tor Project result', 24000);
+      await checked('tor-exit', 12000);
+      send('Tor Project confirmed protected WebView');
+      assert(!JSON.stringify(localStorage).includes('check.torproject.org'), 'private url persisted');
+      click('new');
+      assert(!!$('.protected-start'), 'mode inherited');
+      click('privacy');
+      click('endRoute');
+      assert(count() === 1 && selected() === first && !$('.private-tag'), 'closed protected session');
+      send('pass');
+      return;
+    }
     if (!online && !search && !localModel) {
       click('menu');
       click('help');
@@ -179,6 +237,9 @@ async function check(
     await checked('prepare');
     await assistantCheck({ base, windows, $, assert, click, checked, enter, wait, pause, send });
     await walletCheck({ $, wait, checked, pause, assert, send, click, windows });
+    assert($('#prefs-filter') && count() === 2, 'dedicated settings tab');
+    click('close:' + selected());
+    await wait(() => selected() === first, 'return to site from settings');
     await checked('prepare');
     click('bookmark');
     assert($('.lit'), 'bookmark star');
@@ -272,7 +333,7 @@ async function check(
       click('menu');
       click('settings');
       click('passwords');
-      const toggle = $('[data-pref="savePasswords"]');
+      const toggle = $('#drawer [data-pref="savePasswords"]');
       assert(toggle?.checked, 'password consent enabled by default');
       toggle.click();
       await checked('prompts-off');
@@ -298,9 +359,9 @@ async function check(
     click('new');
     enter('sample.onion');
     await wait(() => $('#drawer[open]')?.dataset.page === 'privacy', 'onion address routed to privacy');
-    assert($('#query') && (btn('launchTor') || btn('getTor')), 'no onion search request');
+    assert($('#query') && btn('protected'), 'no onion search request');
     await dismiss();
-    send('onion routed to Tor Browser panel');
+    send('invalid onion never sent to search');
     enter('file:///forbidden-test');
     assert($('#query') && $('#snack.show'), 'invalid navigation blocked');
     click('close:' + selected());
@@ -313,7 +374,8 @@ async function check(
     const restore = $('[data-pref="restoreSession"]');
     assert(restore && !restore.checked, 'session opt in');
     restore.click();
-    await dismiss();
+    assert($('#prefs-filter') && !$('#drawer[open]') && count() === 3, 'settings tab reused');
+    click('close:' + selected());
     click('privacy');
     await wait(() => btn('private'), 'reopen privacy controls');
     click('private');

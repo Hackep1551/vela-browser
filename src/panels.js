@@ -24,15 +24,16 @@ import {
   space,
   current,
   privateMode,
+  visibleTabs,
   isBookmarked,
   page,
   isPreset,
   parseStyle,
 } from './model.js';
 
+import { privacyOptions } from './privacy.js';
 const titles = {
   menu: 'Меню Vela',
-  settings: 'Настройки',
   spaces: 'Пространства',
   privacy: 'Приватность',
   passwords: 'Пароли и карты',
@@ -42,7 +43,6 @@ const titles = {
   bookmarks: 'Закладки',
   appearance: 'Оформление',
   collections: 'Наборы вкладок',
-  engine: 'Поисковая система',
   shortcuts: 'Быстрый доступ',
   tabs: 'Открытые вкладки',
   info: 'Сведения о странице',
@@ -53,10 +53,10 @@ const titles = {
 export const note = (t) => `<p class="notice">${t}</p>`;
 const tag = (t) => `<span class="tag">${t}</span>`;
 const hr = '<hr>';
-function link(cmd, ico, name, sub = '', right = '') {
+export function link(cmd, ico, name, sub = '', right = '') {
   return `<button class="option" data-do="${cmd}">${icon(ico, 18)}<span>${name}${sub ? `<small>${sub}</small>` : ''}</span>${right || icon('ChevronRight', 15)}</button>`;
 }
-function toggle(key, label, desc = '') {
+export function toggle(key, label, desc = '') {
   return `<label class="option toggle"><span>${label}${desc ? `<small>${desc}</small>` : ''}</span><input type="checkbox" role="switch" data-pref="${key}" ${s.settings[key] ? 'checked' : ''}></label>`;
 }
 const primary = (cmd, txt, sym = '') =>
@@ -155,11 +155,12 @@ function customizer() {
  ${styleOptions('start', starts, s.start, 'Новая вкладка')}
  </div>` +
     hr +
-    toggle('shortcuts', 'Быстрый доступ') +
+    link('themes', 'GalleryHorizontalEnd', 'Готовые стили') +
+    toggle('shortcuts', 'Показывать мои ярлыки') +
     link('shortcuts', 'Pencil', 'Изменить ярлыки') +
     toggle(
       'minimal',
-      s.start === 'sets' ? 'Скрыть наборы' : s.start === 'brand' ? 'Скрыть логотип' : 'Скрыть часы'
+      s.start === 'sets' ? 'Скрыть приветствие' : s.start === 'brand' ? 'Скрыть логотип' : 'Скрыть часы'
     ) +
     toggle('calm', 'Однотонный фон') +
     toggle('smooth', 'Плавные переходы')
@@ -242,19 +243,22 @@ export const panels = Object.keys(titles);
 function browserPanel(type) {
   const p = current(),
     t = active(),
-    home = p.id === 'home',
+    home = p.id === 'home' || p.id === 'settings',
     secret = privateMode();
   const key = (text) => (s.android ? '' : '<kbd>' + text + '</kbd>');
   const history = () =>
-    s.history.length
+    s.history.length || s.queries.length
       ? `<div class="list-head"><h3>Недавние страницы</h3><button class="text-link" data-do="wipe">Очистить</button></div>` +
-        library('history')
+        (s.queries.length
+          ? `<details class="past-searches"><summary>История поиска · ${s.queries.length}</summary>${s.queries.map((q, i) => `<div class="listing"><button class="option" data-do="repeatQuery:${i}">${icon('History', 16)}<span>${esc(q)}</span></button>${btn('delQuery:' + i, 'X', 'Удалить запрос', '', 15)}</div>`).join('')}</details>`
+          : '') +
+        (s.history.length ? library('history') : '')
       : empty('History', 'Пока нет посещений');
   switch (type) {
     case 'tabs':
       return (
-        space()
-          .tabs.map(
+        visibleTabs()
+          .map(
             (t) => `<div class="listing">
   <button class="option" data-do="tab:${t.uid}">${fav(t.priv ? 'private' : current(t).id)}<span>${esc(current(t).title)}</span>${t.uid === active().uid ? icon('Check', 16) : ''}</button>
   ${btn('close:' + t.uid, 'X', 'Закрыть вкладку', '', 15)}</div>`
@@ -262,7 +266,10 @@ function browserPanel(type) {
           .join('') +
         hr +
         link('new', 'Plus', 'Новая вкладка') +
-        (s.android ? link('private', 'EyeOff', 'Приватная вкладка') : '') +
+        (s.android && !s.protectedWindow
+          ? link('private', 'EyeOff', 'Приватная вкладка') +
+            link('protected', 'ShieldCheck', 'Суперприватная вкладка')
+          : '') +
         (s.closed.length ? link('restore', 'Undo2', 'Вернуть закрытую вкладку') : '')
       );
     case 'spaces':
@@ -275,7 +282,7 @@ function browserPanel(type) {
               'space:' + i,
               sp.ico,
               esc(sp.name),
-              countTabs(sp.tabs.length),
+              countTabs(visibleTabs(sp).length),
               s.space === i ? icon('Check') : icon('ChevronRight', 15)
             )
           )
@@ -297,15 +304,31 @@ function browserPanel(type) {
     case 'extensions':
       return extensionsPanel();
     case 'menu':
+      if (s.protectedWindow)
+        return [
+          link('new', 'Plus', 'Новая суперприватная вкладка'),
+          link('tabs', 'Layers', 'Все вкладки', '', tag(visibleTabs().length)),
+          link('privacy', 'ShieldCheck', 'О соединении'),
+          link('endRoute', 'X', 'Завершить сеанс'),
+        ].join('');
       return [
         link('new', 'Plus', 'Новая вкладка', '', key(mod + ' T')),
         link('private', 'EyeOff', 'Приватная вкладка', '', key(mod + ' ⇧ N')),
+        link(
+          'protected',
+          'ShieldCheck',
+          'Суперприватная вкладка',
+          s.route ? (s.route.tor ? 'Через Tor' : 'Через свой прокси') : ''
+        ),
         s.closed.length ? link('restore', 'Undo2', 'Вернуть закрытую вкладку', '', key(mod + ' ⇧ T')) : '',
         hr,
-        link('tabs', 'Layers', 'Все вкладки', '', tag(space().tabs.length)),
-        link('collections', 'FolderOpen', 'Наборы вкладок'),
-        link('spaces', 'UserRound', 'Пространства', esc(space().name)),
-        secret ? '' : link('assistant', 'Sparkles', 'Помощник Vela AI', '', key(mod + ' ⇧ A')),
+        s.android
+          ? link('settings', 'Settings', 'Настройки')
+          : link('tabs', 'Layers', 'Все вкладки', '', tag(visibleTabs().length)),
+        s.android
+          ? link('appearance', 'Palette', 'Оформление')
+          : link('spaces', 'UserRound', 'Пространства', esc(space().name)),
+        secret || s.android ? '' : link('assistant', 'Sparkles', 'Помощник Vela AI', '', key(mod + ' ⇧ A')),
         hr,
         link('bookmarks', 'Bookmark', 'Закладки'),
         link('history', 'History', 'История', '', key(mac ? '⌘ Y' : 'Ctrl H')),
@@ -315,62 +338,22 @@ function browserPanel(type) {
           ? ''
           : `<div class="zoom-controls"><span>Масштаб</span>${btn('smaller', 'Minus', 'Уменьшить')}<button data-do="actual">${Math.round((t.zoom || 1) * 100)}%</button>${btn('larger', 'Plus', 'Увеличить')}</div>`,
         hr,
-        link('appearance', 'Palette', 'Оформление', '', key('F2')),
-        link('themes', 'GalleryHorizontalEnd', 'Готовые стили'),
-        link('settings', 'Settings', 'Настройки'),
+        s.android ? '' : link('appearance', 'Palette', 'Оформление', '', key('F2')),
+        s.android ? '' : link('settings', 'Settings', 'Настройки'),
         link('help', 'Info', 'О браузере'),
       ].join('');
-    case 'settings':
-      return (
-        link('spaces', 'UserRound', 'Мой профиль', esc(space().name)) +
-        hr +
-        link(
-          'appearance',
-          'SlidersHorizontal',
-          'Оформление',
-          themes[s.theme].title + ' · ' + (s.android ? starts[s.start][0] : layouts[s.layout][0])
-        ) +
-        link('engine', 'Search', 'Поисковая система', engines[s.settings.engine][0]) +
-        (secret ? '' : link('aiSettings', 'Sparkles', 'Vela AI', 'Провайдер, модель и ключ')) +
-        link('privacy', 'Shield', 'Приватность') +
-        (secret
-          ? ''
-          : link('extensions', 'Puzzle', 'Расширения', 'Установка и управление') +
-            link('passwords', 'KeyRound', 'Пароли и карты') +
-            link(
-              'importData',
-              'Upload',
-              'Перенос данных',
-              s.android ? 'Из экспортированного файла' : 'Из другого браузера или файла'
-            )) +
-        (s.windows || s.android ? link('cache', 'Database', 'Данные и кэш') : '') +
-        hr +
-        toggle(
-          'restoreSession',
-          'Продолжить с прежних вкладок',
-          'Сохранять адреса обычных вкладок при выходе'
-        ) +
-        toggle('smooth', 'Плавные переходы', 'С учётом настроек движения системы') +
-        link('help', 'Info', 'О браузере')
-      );
     case 'privacy':
+      if (t.route) return privacyOptions();
       return (
         `<div class="privacy-summary">${icon(secret ? 'EyeOff' : 'Shield', 27)}<div><strong>${secret ? 'Приватная вкладка' : 'Обычная вкладка'}</strong><small>${secret ? 'Без записи в историю Vela' : 'Локальный профиль Vela'}</small></div></div>` +
         note(
-          'Приватные вкладки используют отдельный сеанс движка. Vela исключает их из истории, восстановления и наборов. Загруженные файлы остаются на диске.'
+          'Приватные вкладки используют отдельный сеанс движка. Vela исключает их из истории и восстановления. Загруженные файлы остаются на диске.'
         ) +
         (secret
           ? secondary('close:' + t.uid, 'Закрыть приватную вкладку')
           : primary('private', 'Открыть приватную вкладку', 'EyeOff')) +
         hr +
-        '<div class="tor-entry"><h3>Tor Browser</h3>' +
-        note(
-          'Вкладки Vela не скрывают IP. Для доступа через сеть Tor используйте отдельное окно Tor Browser. Адрес страницы, данные входа и чат туда не передаются.'
-        ) +
-        (s.tor
-          ? primary('launchTor', 'Открыть Tor Browser', 'ExternalLink')
-          : secondary('getTor', 'Сайт Tor Project · обычное соединение')) +
-        '</div>' +
+        privacyOptions() +
         hr +
         (secret ? '' : link('passwords', 'KeyRound', 'Пароли и карты')) +
         (s.windows || s.android ? link('cache', 'Database', 'Данные и кэш') : '') +
@@ -456,20 +439,9 @@ function browserPanel(type) {
           'Файлы сохраняются средствами системного движка. Приватные загрузки в списке Vela не отображаются.'
         )
       );
-    case 'engine':
-      return (
-        Object.entries(engines)
-          .map(
-            ([id, [label]]) =>
-              `<button data-do="engineSet:${id}" class="option">${fav(id, 20)}<span>${label}</span>${s.settings.engine === id ? icon('Check') : ''}</button>`
-          )
-          .join('') +
-        hr +
-        note('Подсказки подбираются на устройстве. Поисковая система получает запрос после нажатия Enter.')
-      );
     case 'info':
       return (
-        `<div class="profile">${fav(p.id, 28)}<span>${esc(home ? 'Стартовая страница Vela' : new URL(p.url).hostname)}<small dir="ltr">${esc(p.url)}</small></span></div>` +
+        `<div class="profile">${fav(p.id, 28)}<span>${esc(home ? (p.id === 'settings' ? 'Настройки Vela' : 'Стартовая страница Vela') : new URL(p.url).hostname)}<small dir="ltr">${esc(p.url)}</small></span></div>` +
         note(
           home
             ? 'Локальная страница браузера.'
@@ -485,18 +457,17 @@ function browserPanel(type) {
     case 'help':
       return (
         `<div class="profile">${mark(34)}<span>Vela ${esc(s.version || '')}<small>Rust · ${s.android ? 'Android System WebView' : s.windows ? 'WebView2' : 'WebKit'}</small></span></div>` +
-        note(
-          'Вкладки, личные наборы и оформление хранятся на этом устройстве. Синхронизация не подключена.'
-        ) +
+        note('История, закладки и оформление хранятся на этом устройстве. Синхронизация не подключена.') +
         updatesPanel() +
         hr +
-        link('themes', 'GalleryHorizontalEnd', 'Готовые стили') +
         (s.android
           ? note(
               'Кнопка с числом внизу открывает список вкладок. Системная кнопка «Назад» закрывает панель или возвращает на предыдущую страницу.'
             )
           : `<h3>Клавиатура</h3>` +
             [
+              ['Поиск', mod + ' K'],
+              ['Настройки', mod + ' ,'],
               ['Адрес', mod + ' L'],
               ['Новая вкладка', mod + ' T'],
               ['Закрыть вкладку', mod + ' W'],

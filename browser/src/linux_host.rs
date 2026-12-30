@@ -10,6 +10,7 @@ use wry::{WebView, WebViewExtUnix};
 
 fn vk(name: &str) -> Option<u32> {
     Some(match name {
+        "comma" => 0xbc,
         "F2" => 0x71,
         "F4" => 0x73,
         "F5" => 0x74,

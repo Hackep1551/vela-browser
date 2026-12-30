@@ -21,12 +21,79 @@ function model() {
 }
 
 test('first launch starts with an empty profile', () => {
-  const { state, space, current } = model();
+  const { state, space, current, visibleTabs } = model();
+  assert.equal(visibleTabs().length, 0);
   assert.equal(space().tabs.length, 1);
   assert.equal(current().id, 'home');
-  for (const key of ['history', 'bookmarks', 'closed']) assert.equal(state[key].length, 0);
+  for (const key of ['history', 'queries', 'quick', 'bookmarks', 'closed'])
+    assert.equal(state[key].length, 0);
   assert.equal(state.theme, 'north');
   assert.equal(state.layout, 'top');
+});
+
+test('closing the last tab keeps an uncounted start page and restores the original tab', () => {
+  const { newTab, current, active, visibleTabs, drop, restore, space, state, parseEntry } = model();
+  const initial = active().uid;
+  drop(initial);
+  assert.equal(active().uid, initial);
+  assert.equal(state.closed.length, 0);
+  newTab();
+  assert.equal(visibleTabs().length, 1);
+  const first = active().uid;
+  assert.equal(space().tabs.length, 1);
+  newTab(parseEntry('vela://settings'));
+  assert.equal(current().id, 'settings');
+  drop(active().uid);
+  drop(first);
+  assert.equal(visibleTabs().length, 0);
+  assert.equal(current().url, 'vela://start');
+  assert.equal(restore(), true);
+  assert.equal(active().uid, first);
+  assert.equal(space().tabs.length, 1);
+});
+
+test('search history only migrates supported engine searches and keeps newest unique queries', () => {
+  const { searchTerm, rememberQuery, state, engines, parseEntry } = model();
+  for (const engine of Object.keys(engines)) {
+    state.settings.engine = engine;
+    assert.equal(searchTerm(parseEntry('суп из грибов + овощи').url), 'суп из грибов + овощи');
+  }
+  assert.equal(searchTerm('https://ya.ru/search/touch/?text=Rust+browser'), 'Rust browser');
+  for (const ordinary of [
+    'https://www.google.com/maps?q=Paris',
+    'https://www.youtube.com/watch?v=123',
+    'https://news.yandex.ru/search/?text=site',
+    'https://example.org/?q=site',
+    'invalid',
+  ])
+    assert.equal(searchTerm(ordinary), null);
+  rememberQuery('   Как   приготовить   ');
+  rememberQuery('Другое');
+  rememberQuery('как приготовить');
+  rememberQuery('КАК ПРИГОТОВИТЬ', true);
+  rememberQuery('a'.repeat(56) + '.onion');
+  assert.deepEqual([...state.queries], ['как приготовить', 'Другое']);
+  for (let i = 0; i < 120; i++) rememberQuery('Новый запрос ' + i);
+  assert.equal(state.queries.length, 100);
+  assert.equal(state.queries[0], 'Новый запрос 119');
+});
+
+test('onion services never go to the search engine or a normal renderer', () => {
+  const { parseEntry, realPage, onionPage, onionAddress } = model();
+  const service = 'a'.repeat(56) + '.onion';
+  for (const input of [
+    service,
+    'https://' + service + '/page',
+    '//sub.' + service,
+    'bad.onion',
+    'example。onion',
+  ]) {
+    assert.ok(onionAddress(input));
+    assert.equal(parseEntry(input), null);
+  }
+  assert.equal(realPage('http://' + service), null);
+  assert.equal(onionPage('bad.onion'), null);
+  assert.equal(onionPage(service).url, 'http://' + service + '/');
 });
 
 test('address normalization, IDNs, loopback, IPv6 and explicit ports', () => {
@@ -81,6 +148,8 @@ test('search uses the selected engine and encodes user text once', () => {
 
 test('closing preserves normal tabs only, tab sets deduplicate URLs in one space', () => {
   const { space, state, page, active, openSet, groups, newTab, drop, restore, privateMode } = model();
+  assert.equal(groups.length, 0);
+  groups.push({ name: 'Custom', items: ['github', 'rust', 'mdnwebdocs', 'vercel'] });
   openSet(groups[0]);
   const n = space().tabs.length;
   assert.ok(n >= 4);

@@ -108,14 +108,14 @@ try {
   await settings();
   await action('passwords');
   assert.deepEqual(await ui.evaluate(() => changes.at(-1)), { passwords: true, cards: true });
-  await q('[data-pref=saveCards]').click();
+  await q('#drawer [data-pref=saveCards]').click();
   assert.deepEqual(await ui.evaluate(() => changes.at(-1)), { passwords: true, cards: false });
   await ui.waitForTimeout(260);
   await ui.reload();
   await settings();
   await action('passwords');
   assert.deepEqual(await ui.evaluate(() => changes.at(-1)), { passwords: true, cards: false });
-  await q('[data-pref=saveCards]').click();
+  await q('#drawer [data-pref=saveCards]').click();
   await action('walletLogins');
   await q('#wallet input[name=master]').waitFor();
   await record('setup');

@@ -8,6 +8,10 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +24,8 @@ pub struct Check {
     #[cfg(feature = "ui-test")]
     store: bool,
     search: bool,
+    tor: bool,
+    proxy: Option<Arc<AtomicBool>>,
     local_model: bool,
     local_site: Option<String>,
     report: PathBuf,
@@ -30,15 +36,20 @@ impl Check {
     pub fn from_args(args: &[String]) -> Result<Option<Self>, Box<dyn Error>> {
         let store = cfg!(feature = "ui-test") && args.iter().any(|v| v == "--check-store");
         let extensions = store || args.iter().any(|v| v == "--check-extensions");
+        let tor = args.iter().any(|s| s == "--check-tor");
+        let proxy = args.iter().any(|s| s == "--check-proxy");
         let search = args.iter().any(|v| v == "--check-search");
         let local_port = args
             .iter()
             .find_map(|v| v.strip_prefix("--check-local-ai="))
             .map(str::parse::<u16>)
             .transpose()?;
-        let online =
-            store || local_port.is_some() || search || args.iter().any(|v| v == "--check-online");
-        if !online && !extensions && !args.iter().any(|v| v == "--check") {
+        let online = tor
+            || store
+            || local_port.is_some()
+            || search
+            || args.iter().any(|v| v == "--check-online");
+        if !online && !extensions && !proxy && !args.iter().any(|v| v == "--check") {
             return Ok(None);
         }
         let root = std::env::temp_dir().join(format!(
@@ -49,7 +60,7 @@ impl Check {
                 .as_millis()
         ));
         let report = std::env::temp_dir().join(format!("Vela-Check-{}.txt", std::process::id()));
-        let timeout = if cfg!(target_os = "linux") {
+        let timeout = if tor || cfg!(target_os = "linux") {
             240
         } else if online {
             85
@@ -66,6 +77,8 @@ impl Check {
             #[cfg(feature = "ui-test")]
             store,
             search,
+            tor,
+            proxy: None,
             local_model: local_port.is_some(),
             local_site: if local_port.is_some() && args.iter().any(|v| v == "--with-tools") {
                 Some(serve()?)
@@ -75,7 +88,11 @@ impl Check {
             deadline: Instant::now() + Duration::from_secs(timeout),
             base: String::new(),
         };
-        if let Some(port) = local_port {
+        if proxy {
+            let allow = Arc::new(AtomicBool::new(false));
+            c.base = proxy_fixture(allow.clone())?;
+            c.proxy = Some(allow);
+        } else if let Some(port) = local_port {
             c.base = format!("http://127.0.0.1:{port}")
         } else if !online || search {
             c.base = serve()?
@@ -98,7 +115,7 @@ impl Check {
         let js = format!(
             "({})({},{},{},{});",
             include_str!("../tests/check.js"),
-            json!({"online":self.online,"extensions":self.extensions,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
+            json!({"online":self.online,"tor":self.tor,"proxy":self.proxy.is_some(),"extensions":self.extensions,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
             include_str!("../tests/assistant.js"),
             include_str!("../tests/wallet.js"),
             extension_test
@@ -122,11 +139,26 @@ impl Check {
             }
             #[cfg(windows)]
             "prompts-on" | "prompts-off" if !self.online => {
+                // Settings is now a local tab. Check the native setting in all
+                // open webviews, including the background one the user left.
+                let ok = b.native_prompts_off() && b.password_prompts() == (s == "prompts-on");
+                b.push(json!({"kind":"checked","ok":ok}));
+                None
+            }
+            "proxy-retry" if self.proxy.is_some() => {
+                if let Some(allow) = &self.proxy {
+                    allow.store(true, Ordering::Release);
+                    b.push(json!({"kind":"checked","ok":true}));
+                }
+                None
+            }
+            "tor-exit" if self.tor => {
+                // A protected guest has page scripts disabled. Use the native
+                // address here and the WebView's document title in check.js.
                 let ok = b
                     .visible_view()
-                    .and_then(|view| crate::windows_host::password_prompts_enabled(view).ok())
-                    == Some(false)
-                    && b.password_prompts() == (s == "prompts-on");
+                    .and_then(|v| v.url().ok())
+                    .is_some_and(|url| url.starts_with("https://check.torproject.org/"));
                 b.push(json!({"kind":"checked","ok":ok}));
                 None
             }
@@ -303,6 +335,49 @@ impl Check {
     pub fn finish(&self, success: bool, why: &str) {
         self.log(&format!("{} {why}", if success { "PASS" } else { "FAIL" }));
     }
+}
+
+// A closed test fixture. It initially refuses all destinations. After
+// the error UI has appeared it serves one local document and never relays.
+fn proxy_fixture(allow: Arc<AtomicBool>) -> std::io::Result<String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?.to_string();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let allow = allow.clone();
+            std::thread::spawn(move || -> std::io::Result<()> {
+                stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+                let mut buf = [0; 512];
+                stream.read_exact(&mut buf[..3])?;
+                if buf[..3] != [5, 1, 0] {
+                    return Ok(());
+                }
+                stream.write_all(&[5, 0])?;
+                stream.read_exact(&mut buf[..5])?;
+                let n = buf[4] as usize;
+                if buf[..4] != [5, 1, 0, 3] {
+                    return Ok(());
+                }
+                stream.read_exact(&mut buf[..n + 2])?;
+                if !allow.load(Ordering::Acquire) || &buf[..n + 2] != b"retry.vela.example\x00\x50"
+                {
+                    return stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+                }
+                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                let n = stream.read(&mut buf)?;
+                if buf[..n].starts_with(b"GET /") {
+                    let body = "<title>Proxy fixture loaded</title><script>document.title='Unexpected scripts'</script>";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )?;
+                }
+                Ok(())
+            });
+        }
+    });
+    Ok(address)
 }
 
 pub fn serve() -> Result<String, Box<dyn Error>> {

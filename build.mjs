@@ -12,6 +12,7 @@ const data = (file, type = 'image/webp') =>
 const symbols = {};
 const icons = [
   'Puzzle',
+  'Copy',
   'FileArchive',
   'ShieldCheck',
   'BookOpenText',
@@ -173,7 +174,7 @@ const nativeWindow = read('src/window.html')
       '\n' +
       read('browser/ui/wallet.css') +
       '\n' +
-      read('browser/ui/android.css')
+      read('browser/ui/android.css') + '\n' + read('browser/ui/navigation.css') + '\n' + read('browser/ui/settings.css')
   )
   .replace('/*DATA*/', () => `const LIB=${JSON.stringify({ symbols, logos, assets, thumbs })};`)
   .replace('/*BUNDLE*/', () => nativeScript.replace(/<\/script/gi, '<\\/script'))

@@ -2,6 +2,8 @@ use crate::{assistant, forms, guide, secrets::Peer, updates, wallet};
 use std::sync::{Arc, mpsc::Sender};
 
 pub enum Message {
+    Route(crate::privacy::Event),
+    Suggestions(serde_json::Value),
     Wallet(wallet::Event),
     Form(forms::Event),
     Assistant(assistant::Event),

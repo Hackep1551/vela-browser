@@ -25,13 +25,10 @@ export const engines = {
   yandex: ['Яндекс', 'https://ya.ru/search/?text='],
   duckduckgo: ['DuckDuckGo', 'https://duckduckgo.com/?q='],
 };
-export const groups = [
-  { name: 'Разработка', icon: 'CodeXml', items: ['github', 'rust', 'mdnwebdocs', 'vercel'] },
-  { name: 'Вдохновение', icon: 'Aperture', items: ['figma', 'dribbble', 'pinterest'] },
-  { name: 'Отдых', icon: 'AudioLines', items: ['youtube', 'spotify', 'twitch', 'reddit'] },
-];
+export const groups = [];
 export function page(id) {
   if (id === 'home') return { id, title: 'Новая вкладка', url: 'vela://start' };
+  if (id === 'settings') return { id, title: 'Настройки', url: 'vela://settings' };
   if (typeof id === 'object') return id;
   const [title, url] = sites[id];
   return { id, title, url: 'https://' + url };
@@ -75,10 +72,14 @@ export const state = {
   mobile: false,
   bookmarks: [],
   history: [],
+  queries: [],
+  route: null,
+  protectedWindow: false,
   closed: [],
-  quick: ['youtube', 'telegram', 'github', 'figma', 'spotify', 'notion'].map(page),
+  quick: [],
   settings: {
     engine: Object.hasOwn(engines, saved.engine) ? saved.engine : 'google',
+    suggestions: saved.suggestions !== false,
     shortcuts: !!direct || saved.shortcuts !== false,
     minimal: !direct && saved.minimal === true,
     calm: !direct && saved.calm === true,
@@ -99,7 +100,8 @@ export function isPreset() {
 }
 export function remember() {
   // Only presentation preferences. No account data, URLs, search terms or tabs.
-  const { engine, shortcuts, minimal, calm, smooth } = state.settings;
+  if (state.protectedWindow) return;
+  const { engine, shortcuts, minimal, calm, smooth, suggestions } = state.settings;
   const { theme, layout, start, tint } = state;
   if (!isPreset()) state.personal = { id: [theme, layout, start, tint].join('-'), shortcuts, minimal, calm };
   try {
@@ -107,6 +109,7 @@ export function remember() {
       prefsKey,
       JSON.stringify({
         engine,
+        suggestions,
         shortcuts,
         minimal,
         calm,
@@ -121,39 +124,44 @@ export function remember() {
   } catch {}
 }
 let seq = 0;
-export const tab = (p = page('home'), priv = false) => ({
+export const internal = (p) => p.id === 'home' || p.id === 'settings';
+export const tab = (p = page('home'), priv = false, route = null) => ({
   uid: ++seq,
-  stack: p.id !== 'home' ? [page('home'), p] : [p],
-  idx: p.id !== 'home' ? 1 : 0,
-  priv,
+  stack: internal(p) ? [p] : [page('home'), p],
+  idx: internal(p) ? 0 : 1,
+  priv: !!priv || !!route,
+  route,
 });
+const emptyTab = () => ({ ...tab(), empty: true });
 export const space = () => state.spaces[state.space];
+export const visibleTabs = (sp = space()) => sp.tabs.filter((t) => !t.empty);
 export const active = () => space().tabs.find((t) => t.uid === space().active);
 export const current = (t = active()) => t.stack[t.idx];
 export const privateMode = () => active().priv;
 export const isBookmarked = () => state.bookmarks.some((p) => p.url === current().url);
 export function createSpace(name, items = ['home'], ico = 'Folder') {
-  const tabs = items.map((id) => tab(page(id)));
+  const tabs = items.length === 1 && items[0] === 'home' ? [emptyTab()] : items.map((id) => tab(page(id)));
   state.spaces.push({ name, ico, tabs, active: tabs[0].uid });
 }
 createSpace('Личное', ['home'], 'House');
 createSpace('Работа', ['home'], 'BriefcaseBusiness');
 createSpace('Отдых', ['home'], 'Moon');
-export function newTab(p = page('home'), priv = privateMode()) {
-  const t = tab(p, priv);
+export function newTab(p = page('home'), priv = privateMode(), route = priv ? active().route : null) {
+  const t = tab(p, priv, route);
+  if (active().empty) space().tabs.length = 0;
   space().tabs.push(t);
   space().active = t.uid;
 }
 export function drop(uid) {
   const s = space(),
     index = s.tabs.findIndex((t) => t.uid === uid);
-  if (index < 0) return false;
+  if (index < 0 || s.tabs[index].empty) return false;
   const [t] = s.tabs.splice(index, 1);
   if (!t.priv) {
     state.closed.unshift({ t, space: state.space, index });
     state.closed.length = Math.min(20, state.closed.length);
   }
-  if (!s.tabs.length) s.tabs.push(tab());
+  if (!s.tabs.length) s.tabs.push(emptyTab());
   if (s.active === uid) s.active = s.tabs[Math.min(index, s.tabs.length - 1)].uid;
   return !t.priv;
 }
@@ -161,6 +169,7 @@ export function restore() {
   const obj = state.closed.shift();
   if (!obj) return false;
   state.space = obj.space;
+  if (active().empty) space().tabs.length = 0;
   space().tabs.splice(obj.index, 0, obj.t);
   space().active = obj.t.uid;
   return true;
@@ -175,30 +184,41 @@ export function openSet(group) {
   }
   space().active = first;
 }
-export function matches(query) {
-  const q = query.toLocaleLowerCase().trim();
-  const hit = (p) => [p.title, p.url].some((v) => v.toLocaleLowerCase().includes(q));
-  const open = space().tabs.filter(
-    (t) => t.priv === privateMode() && current(t).id !== 'home' && t.uid !== active().uid && hit(current(t))
-  );
-  const source = [...state.quick, ...Object.keys(sites).map(page)];
-  const seen = new Set(open.map((t) => current(t).url));
-  const out = open.map((t) => ({ cmd: 'tab:' + t.uid, p: current(t), type: 'Вкладка' }));
-  for (const p of source)
-    if (!seen.has(p.url) && hit(p)) {
-      seen.add(p.url);
-      out.push({ cmd: 'goto:' + source.indexOf(p), p, type: 'Сайт' });
-    }
-  return { source, out };
+export function rememberQuery(value, append = false) {
+  if (typeof value !== 'string') return;
+  const query = value.trim().replace(/\s+/g, ' ');
+  if (!query || query.length > 280 || onionAddress(query)) return;
+  const old = state.queries.findIndex((q) => q.toLowerCase() === query.toLowerCase());
+  if (old >= 0) {
+    if (append) return;
+    state.queries.splice(old, 1);
+  }
+  if (append) state.queries.push(query);
+  else state.queries.unshift(query);
+  state.queries.length = Math.min(100, state.queries.length);
+}
+export function searchTerm(raw) {
+  try {
+    const u = new URL(raw),
+      host = u.hostname.replace(/^www\./, '');
+    if (['google.com', 'google.ru'].includes(host) && u.pathname === '/search')
+      return u.searchParams.get('q');
+    if (['ya.ru', 'yandex.ru', 'yandex.com'].includes(host) && /^\/search(?:\/touch)?\/?$/.test(u.pathname))
+      return u.searchParams.get('text');
+    if (['duckduckgo.com', 'html.duckduckgo.com'].includes(host) && /^\/(?:html\/?)?$/.test(u.pathname))
+      return u.searchParams.get('q');
+  } catch {}
+  return null;
 }
 export function parseEntry(text) {
   const q = text.trim();
   if (!q || q === 'vela://start') return page('home');
+  if (q === 'vela://settings') return page('settings');
   return inputPage(q);
 }
 
 // Normalize typed addresses with the browser's URL parser before Rust validates them.
-export function realPage(raw, title = '') {
+export function realPage(raw, title = '', allowOnion = false) {
   try {
     if (typeof raw !== 'string' || raw.length > 16384 || /[\u0000-\u001f\u007f]/.test(raw)) return null;
     const u = new URL(raw);
@@ -211,7 +231,11 @@ export function realPage(raw, title = '') {
       u.hostname.replace(/\.+$/, '') === 'vela.browser'
     )
       return null;
-    if (/(^|\.)onion\.*$/i.test(u.hostname)) return null;
+    if (
+      /(^|\.)onion\.*$/i.test(u.hostname) &&
+      !(allowOnion && /(?:^|\.)[a-z2-7]{56}\.onion$/.test(u.hostname))
+    )
+      return null;
     const root = u.hostname.replace(/^www\./, '');
     const id =
       Object.keys(sites).find((key) => sites[key][1].split('/')[0].replace(/^www\./, '') === root) || 'web';
@@ -229,6 +253,11 @@ export function onionAddress(q) {
     .normalize('NFKC')
     .replace(/[\u3002\uff61]/gu, '.');
   return /(?:[^\s.]\.onion\.*|^(?:https?:)?\/\/onion\.*)(?=[:/?#\s]|$)/i.test(value);
+}
+export function onionPage(value) {
+  const raw = value.trim();
+  if (!onionAddress(raw)) return null;
+  return realPage(/^https?:\/\//i.test(raw) ? raw : 'http://' + raw.replace(/^\/\//, ''), '', true);
 }
 function inputPage(q) {
   if (onionAddress(q)) return null;

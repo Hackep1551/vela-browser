@@ -12,10 +12,14 @@ mod guide;
 #[path = "../../../browser/src/installer.rs"]
 mod installer;
 mod platform_update;
+#[path = "../../../browser/src/privacy/mod.rs"]
+mod privacy;
 #[path = "../../../browser/src/protocol.rs"]
 mod protocol;
 #[path = "platform.rs"]
 mod secrets;
+#[path = "../../../browser/src/suggestions.rs"]
+mod suggestions;
 #[path = "../../../browser/src/updates.rs"]
 mod updates;
 #[path = "../../../browser/src/vault_store.rs"]
@@ -101,6 +105,9 @@ struct Session {
     wallet: wallet::Wallet,
     forms: forms::Forms,
     guide: guide::Driver,
+    protected: bool,
+    network: privacy::Network,
+    suggestions: suggestions::Service,
     layout: Layout,
     serial: u64,
     callbacks: HashMap<u64, (Instant, Callback)>,
@@ -120,10 +127,14 @@ impl Session {
         cache: PathBuf,
         startup: Option<String>,
         testing: bool,
+        protected: bool,
     ) -> Self {
         let (pipe, inbox) = mpsc::channel();
         let tx = Tx { pipe, peer };
         Self {
+            protected,
+            network: privacy::Network::new(&root),
+            suggestions: Default::default(),
             wallet: wallet::Wallet::new(&root, false, tx.clone()),
             extensions: extensions::Manager::new(&root),
             assistant: assistant::Assistant::new(root, testing),
@@ -156,6 +167,7 @@ impl Session {
         self.callbacks.clear();
     }
     fn lock(&mut self) {
+        self.suggestions.cancel();
         self.reset(false);
         self.assistant.cancel();
         self.wallet.enqueue(wallet::Task::Lock);
@@ -193,21 +205,30 @@ impl Session {
         let Some(command) = protocol::parse(raw) else {
             return;
         };
-        let private = self.layout.private || !self.foreground;
+        let private = self.protected || self.layout.private || !self.foreground;
         let page = view.page(&self.layout);
         let reply = match command {
             Command::Ready {} => {
                 self.updater.cancel();
                 self.extensions.clear_preview();
-                self.sync_extensions();
+                self.network.stop(None);
+                if !self.protected {
+                    self.sync_extensions();
+                }
                 let url = self.startup.take();
                 self.emit(Some(
                     json!({"kind":"ready","android":true,"windows":false,"version":VERSION,
-                    "url":url,"testing":self.testing,"tor":false,"inAppUpdate":true}),
+                    "url":url,"testing":self.testing,"tor":true,"protected":self.protected,"inAppUpdate":!self.protected}),
                 ));
-                Some(self.assistant.status())
+                (!self.protected).then(|| self.assistant.status())
             }
             Command::Show { layout } => {
+                if self.protected && !layout.private {
+                    return;
+                }
+                if layout.id != self.layout.id || layout.private {
+                    self.suggestions.cancel();
+                }
                 if layout.private && !self.layout.private {
                     self.updater.cancel();
                     self.extensions.clear_preview();
@@ -219,9 +240,48 @@ impl Session {
                 self.host(raw);
                 None
             }
-            Command::Open { id, url, private } => {
-                if let Some(url) = web_url(&url) {
-                    self.out.push(json!({"channel":"host","command":{"cmd":"open","id":id,"url":url,"private":private}}));
+            Command::Suggest { call, engine, text } if !private => {
+                self.suggestions.suggest(&self.tx, call, engine, text);
+                None
+            }
+            Command::CancelSuggestions {} => {
+                self.suggestions.cancel();
+                None
+            }
+            Command::LaunchProtected {
+                proxy,
+                url,
+                skin,
+                engine,
+            } if !self.protected => {
+                let url = url.and_then(|u| privacy::address(&u, Some(proxy.is_none())));
+                if proxy.as_ref().is_some_and(|s| s.len() > 280) || engine.len() > 24 {
+                    return;
+                }
+                self.host_value(json!({"cmd":"launchProtected","proxy":proxy,"url":url,"skin":skin,"engine":engine}))
+            }
+            Command::LeaveProtected {} if self.protected => {
+                self.host_value(json!({"cmd":"leaveProtected"}))
+            }
+            Command::StartRoute { token, proxy } if self.protected => {
+                self.network.start(&self.tx, token, proxy)
+            }
+            Command::StopRoute { token } if self.protected => {
+                self.network.stop(Some(token));
+                self.host_value(json!({"cmd":"stopRoute","token":token}))
+            }
+            Command::Open {
+                id,
+                url,
+                private,
+                route,
+            } => {
+                let tor = route.and_then(|t| self.network.endpoint(t)).map(|e| e.tor);
+                if self.protected == route.is_some()
+                    && (!self.protected || (private && tor.is_some()))
+                    && let Some(url) = privacy::address(&url, tor)
+                {
+                    self.out.push(json!({"channel":"host","command":{"cmd":"open","id":id,"url":url,"private":private,"route":route}}));
                     None
                 } else {
                     Some(json!({"kind":"error","id":id,"message":"Адрес недоступен"}))
@@ -298,9 +358,23 @@ impl Session {
     }
     fn receive(&mut self, view: &WebView) {
         while let Ok(msg) = self.inbox.try_recv() {
-            let private = self.layout.private || !self.foreground;
+            let private = self.protected || self.layout.private || !self.foreground;
             let page = view.page(&self.layout);
             let result = match msg {
+                Message::Suggestions(reply) if !private => Some(reply),
+                Message::Route(event) => {
+                    if let Some(value) = self.network.event(event) {
+                        if let Some(token) = value["token"].as_u64()
+                            && let Some(endpoint) = self.network.endpoint(token)
+                        {
+                            self.host_value(json!({"cmd":"configureRoute","token":token,"port":endpoint.port,"marker":endpoint.marker,"tor":endpoint.tor,"probe":privacy::TEST_URL}))
+                        } else {
+                            Some(value)
+                        }
+                    } else {
+                        None
+                    }
+                }
                 Message::Wallet(event) if !private => {
                     use wallet::Event;
                     match event {
@@ -417,6 +491,7 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_start(
     cache: JString,
     start: JString,
     testing: jboolean,
+    protected: jboolean,
 ) -> jboolean {
     let dir = PathBuf::from(string(&mut env, &root));
     let cache = PathBuf::from(string(&mut env, &cache));
@@ -433,7 +508,14 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_start(
     let Ok(mut session) = SESSION.lock() else {
         return 0;
     };
-    *session = Some(Session::new(peer, dir, cache, initial, testing != 0));
+    *session = Some(Session::new(
+        peer,
+        dir,
+        cache,
+        initial,
+        testing != 0,
+        protected != 0,
+    ));
     1
 }
 
@@ -454,8 +536,16 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_allowed(
     mut env: JNIEnv,
     _obj: JObject,
     address: JString,
+    protected: jboolean,
+    tor: jboolean,
 ) -> jboolean {
-    u8::from(web_url(&string(&mut env, &address)).is_some())
+    u8::from(
+        privacy::address(
+            &string(&mut env, &address),
+            (protected != 0).then_some(tor != 0),
+        )
+        .is_some(),
+    )
 }
 
 #[unsafe(no_mangle)]

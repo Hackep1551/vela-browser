@@ -2,7 +2,7 @@
 //! Event callbacks enqueue messages and never construct or switch WebViews inline.
 use crate::{
     browser::{Message, Signal, Tx, send},
-    protocol::{Layout, web_url},
+    protocol::Layout,
     shortcuts::shortcut,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -120,7 +120,13 @@ pub fn shortcuts(view: &WebView, key: u64, tx: &Tx) -> Result<()> {
     Ok(())
 }
 
-pub fn attach(view: &WebView, key: u64, tx: &Tx, private: bool) -> crate::engine::Result<()> {
+pub fn attach(
+    view: &WebView,
+    key: u64,
+    tx: &Tx,
+    private: bool,
+    tor: Option<bool>,
+) -> crate::engine::Result<()> {
     let core = view.webview();
     let controller = view.controller();
     unsafe {
@@ -134,6 +140,10 @@ pub fn attach(view: &WebView, key: u64, tx: &Tx, private: bool) -> crate::engine
             }
         }
         let settings = core.Settings()?;
+        if tor.is_some() {
+            settings.SetIsScriptEnabled(false)?;
+            settings.SetAreDefaultContextMenusEnabled(false)?;
+        }
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsStatusBarEnabled(true)?;
@@ -222,7 +232,7 @@ pub fn attach(view: &WebView, key: u64, tx: &Tx, private: bool) -> crate::engine
                     if initiated.as_bool() {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
-                        if let Some(url) = web_url(&take_pwstr(uri)) {
+                        if let Some(url) = crate::privacy::address(&take_pwstr(uri), tor) {
                             send(
                                 &sender,
                                 Message::Page(

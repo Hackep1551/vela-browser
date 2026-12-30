@@ -40,6 +40,9 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.webkit.ProfileStore;
+import androidx.webkit.ProxyConfig;
+import androidx.webkit.ProxyController;
+import java.io.File;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.io.ByteArrayInputStream;
@@ -54,7 +57,13 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-public final class BrowserActivity extends ComponentActivity {
+public class BrowserActivity extends ComponentActivity {
+    private final boolean protectedWindow = this instanceof ProtectedActivity;
+    private volatile boolean torRoute;
+    private long routeToken;
+    private volatile String probe;
+    private String marker;
+    private boolean routeReady;
     private static final String ORIGIN = "https://vela.browser";
     private static final String EPHEMERAL = "vela-private-";
     private final ActivityResultLauncher<String[]> chooseDocument =
@@ -82,6 +91,10 @@ public final class BrowserActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if (protectedWindow && saved != null) {
+            finish();
+            return;
+        }
         testing = BuildConfig.DEBUG && getIntent().getBooleanExtra("velaTest", false);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         screen = new FrameLayout(this);
@@ -98,11 +111,19 @@ public final class BrowserActivity extends ComponentActivity {
         });
         extensionStorage = new ExtensionStorage(this);
         extensionPanel = new ExtensionPanel(this, extensionStorage);
-        bridge = new NativeBridge(getNoBackupFilesDir(), () -> exchange(NativeBridge.DRAIN, "", 0));
+        File data = getNoBackupFilesDir();
+        if (protectedWindow) {
+            data = new File(data, "Protected");
+            if (!data.isDirectory() && !data.mkdir()) {
+                unavailable("Не удалось открыть отдельный профиль.");
+                return;
+            }
+        }
+        bridge = new NativeBridge(data, () -> exchange(NativeBridge.DRAIN, "", 0));
         privateSupported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         clearPrivateProfiles();
-        if (!bridge.start(getNoBackupFilesDir().getAbsolutePath(), getCacheDir().getAbsolutePath(),
-                    incoming(getIntent()), testing)) {
+        if (!bridge.start(data.getAbsolutePath(), getCacheDir().getAbsolutePath(), incoming(getIntent()),
+                    testing, protectedWindow)) {
             unavailable("Не удалось открыть профиль Vela.");
             return;
         }
@@ -208,11 +229,17 @@ public final class BrowserActivity extends ComponentActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
+    private boolean allowed(String url) {
+        return url != null && bridge.allowed(url, protectedWindow, torRoute);
+    }
+
     private String incoming(Intent intent) {
+        if (protectedWindow)
+            return "";
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()))
             return "";
         String url = intent.getDataString();
-        return url != null && bridge.allowed(url) ? url : "";
+        return url != null && allowed(url) ? url : "";
     }
 
     @Override
@@ -241,8 +268,8 @@ public final class BrowserActivity extends ComponentActivity {
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSafeBrowsingEnabled(true);
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
+        settings.setJavaScriptEnabled(chrome || !protectedWindow);
+        settings.setDomStorageEnabled(chrome || !protectedWindow);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setGeolocationEnabled(false);
         settings.setSupportMultipleWindows(!chrome);
@@ -273,6 +300,16 @@ public final class BrowserActivity extends ComponentActivity {
         if ("ready".equals(msg.optString("kind"))) {
             loaded = true;
             msg.put("privateSupported", privateSupported);
+            msg.put("tor",
+                    privateSupported && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE));
+            if (protectedWindow) {
+                Intent entry = getIntent();
+                msg.put("routeProxy", entry.getStringExtra("proxy"));
+                msg.put("routeTarget", entry.getStringExtra("url"));
+                msg.put("routeSkin", entry.getStringExtra("skin"));
+                msg.put("routeEngine", entry.getStringExtra("engine"));
+                entry.replaceExtras((Bundle) null);
+            }
             msg.put("isolatedScripts", ExtensionScripts.isolated());
         }
         shell.evaluateJavascript(
@@ -352,13 +389,81 @@ public final class BrowserActivity extends ComponentActivity {
         ui("installation", "status", stage ? state : "failed", "reason", state);
     }
 
+    private void configureRoute(JSONObject command) throws JSONException {
+        if (!protectedWindow || !tabs.isEmpty())
+            return;
+        long token = command.getLong("token");
+        routeToken = token;
+        routeReady = false;
+        torRoute = command.getBoolean("tor");
+        probe = command.getString("probe");
+        marker = command.getString("marker");
+        if (privateSupported && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            try {
+                ProxyConfig config = new ProxyConfig.Builder()
+                                             .addProxyRule("socks://127.0.0.1:" + command.getInt("port"))
+                                             .removeImplicitRules()
+                                             .build();
+                ProxyController.getInstance().setProxyOverride(config, getMainExecutor(), () -> {
+                    if (!finishing && routeToken == token) {
+                        routeReady = true;
+                        ui("route", "token", token, "state", "ready", "tor", torRoute);
+                    }
+                });
+                shell.postDelayed(() -> {
+                    if (!finishing && routeToken == token && !routeReady) {
+                        routeToken = 0;
+                        ui("route", "token", token, "state", "error", "message",
+                                "WebView не включил прокси. Сайты не загружались.");
+                    }
+                }, 12000);
+                return;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        ui("route", "token", token, "state", "error", "message",
+                "Для этого режима обновите Android System WebView.");
+    }
+
     private void host(JSONObject command) throws JSONException {
         long id = command.optLong("id");
         Tab tab = tabs.get(id);
         switch (command.getString("cmd")) {
+            case "launchProtected":
+                if (!protectedWindow) {
+                    Intent launch = new Intent(this, ProtectedActivity.class);
+                    for (String key : new String[] {"proxy", "url", "engine", "skin"}) {
+                        if (!command.isNull(key))
+                            launch.putExtra(key, command.getString(key));
+                    }
+                    startActivity(launch);
+                }
+                break;
+            case "leaveProtected":
+                if (protectedWindow)
+                    finish();
+                break;
+            case "configureRoute":
+                configureRoute(command);
+                break;
+            case "stopRoute":
+                if (protectedWindow && command.getLong("token") == routeToken) {
+                    for (long old : new ArrayList<>(tabs.keySet()))
+                        destroy(old);
+                    routeReady = false;
+                    routeToken = 0;
+                    // Never clear the override. A subsequent session replaces it.
+                }
+                break;
             case "open":
                 String url = command.getString("url");
                 boolean secret = command.getBoolean("private");
+                if (protectedWindow
+                        && (!routeReady || !secret || routeToken == 0
+                                || command.optLong("route") != routeToken)) {
+                    ui("error", "id", id, "message", "Прокси недоступен. Прямое соединение отключено.");
+                    return;
+                }
                 if (tab == null) {
                     if (tabs.size() >= 128) {
                         ui("error", "id", id, "message", "Закройте несколько вкладок");
@@ -377,13 +482,13 @@ public final class BrowserActivity extends ComponentActivity {
                         return;
                     }
                 }
-                if (tab.secret == secret && bridge.allowed(url)) {
+                if (tab.secret == secret && allowed(url)) {
                     tab.loading = true;
                     tab.failed = false;
                     if (!tab.secret)
                         tab.extensions.visiting(tab.web, url, extensionScripts);
                     tab.siteView(url);
-                    tab.web.loadUrl(url);
+                    tab.load(url);
                 }
                 break;
             case "show":
@@ -399,7 +504,7 @@ public final class BrowserActivity extends ComponentActivity {
                 frame(command.optString("skin"));
                 break;
             case "navigate":
-                if (tab == null)
+                if (tab == null || tab.pending != null)
                     return;
                 switch (command.getString("action")) {
                     case "back":
@@ -409,8 +514,14 @@ public final class BrowserActivity extends ComponentActivity {
                         tab.traverse(1);
                         break;
                     case "reload":
-                        tab.failed = false;
-                        tab.web.reload();
+                        if (tab.failed && protectedWindow && allowed(tab.requested)) {
+                            tab.failed = false;
+                            tab.loading = true;
+                            tab.load(tab.requested);
+                        } else {
+                            tab.failed = false;
+                            tab.web.reload();
+                        }
                         break;
                     case "stop":
                         tab.web.stopLoading();
@@ -472,7 +583,7 @@ public final class BrowserActivity extends ComponentActivity {
         if (next != null && pagePrivate != next.secret)
             next = null;
         boolean cover = layout.optBoolean("covered");
-        boolean secure = cover || pagePrivate;
+        boolean secure = protectedWindow || cover || pagePrivate;
         if (protectedUi != secure) {
             protectedUi = secure;
             if (secure)
@@ -549,6 +660,33 @@ public final class BrowserActivity extends ComponentActivity {
         boolean failed, loading = true, posted, storeView;
         long document;
         volatile String location = "";
+        volatile String pending;
+        String requested = "";
+        boolean verified;
+
+        void load(String url) {
+            requested = url;
+            if (!protectedWindow || verified) {
+                web.loadUrl(url);
+                return;
+            }
+            if (pending != null) {
+                pending = url;
+                return;
+            }
+            pending = url;
+            web.setVisibility(View.INVISIBLE);
+            web.loadUrl(probe);
+            shell.postDelayed(() -> {
+                if (!finishing && tabs.get(id) == this && pending != null)
+                    reject();
+            }, 12000);
+        }
+
+        void reject() {
+            destroy(id);
+            ui("error", "id", id, "message", "WebView не подтвердил прокси. Сайт не загружался.");
+        }
 
         Tab(long id, boolean secret) {
             this.id = id;
@@ -591,7 +729,7 @@ public final class BrowserActivity extends ComponentActivity {
                                 && hit.getType() != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE))
                     return false;
                 String url = hit.getExtra();
-                if (!bridge.allowed(url))
+                if (!allowed(url))
                     return false;
                 new AlertDialog.Builder(BrowserActivity.this)
                         .setTitle(Uri.parse(url).getHost())
@@ -649,34 +787,42 @@ public final class BrowserActivity extends ComponentActivity {
         }
 
         void state(boolean finished) {
-            if (finishing || tabs.get(id) != this)
+            if (finishing || tabs.get(id) != this || pending != null)
                 return;
+            // The last committed document can differ from a pending or
+            // refused navigation. Keep the destination for the retry button.
             String url = web.getUrl();
-            if (url != null && bridge.allowed(url))
+            if (!loading && !failed && url != null && allowed(url))
                 location = url;
             if (location.isEmpty())
                 return;
-            String title = web.getTitle();
+            String title = failed ? "" : web.getTitle();
             if (title == null)
                 title = "";
             title = title.replaceAll("[\\p{Cc}\\u202a-\\u202e\\u2066-\\u2069]", "");
             if (title.length() > 210)
                 title = title.substring(0, 210);
+            String message = "Не удалось загрузить страницу. Проверьте соединение и адрес.";
+            if (protectedWindow)
+                message = torRoute
+                        ? "Не удалось открыть сайт через Tor. Попробуйте ещё раз. Прямой доступ отключён."
+                        : "Прокси не смог открыть сайт. Проверьте соединение и повторите попытку.";
             ui("state", "id", id, "url", location, "title", title, "loading", loading, "finished",
                     finished && !failed, "back", web.canGoBack(), "forward", web.canGoForward(), "error",
-                    failed ? "Не удалось загрузить страницу. Проверьте соединение и адрес."
-                           : JSONObject.NULL);
+                    failed ? message : JSONObject.NULL);
         }
 
         void started(String url) {
-            if (!bridge.allowed(url)) {
+            if (pending != null && url.equals(probe))
+                return;
+            if (pending != null || !allowed(url)) {
                 web.stopLoading();
                 return;
             }
             if (shown == this)
                 exchange(NativeBridge.NAVIGATION, "", 0);
             document = ++nextDocument;
-            location = url;
+            location = requested = url;
             loading = true;
             failed = false;
             posted = false;
@@ -695,7 +841,7 @@ public final class BrowserActivity extends ComponentActivity {
             if (!request.isForMainFrame())
                 return false;
             String url = request.getUrl().toString();
-            if (bridge.allowed(url)) {
+            if (allowed(url)) {
                 tab.siteView(url);
                 if (!tab.secret)
                     tab.extensions.visiting(view, url, extensionScripts);
@@ -712,7 +858,9 @@ public final class BrowserActivity extends ComponentActivity {
             if (host != null
                     && (host.equalsIgnoreCase("vela.browser") || host.equalsIgnoreCase("vela.browser.")))
                 return blocked();
-            if (request.isForMainFrame() && !bridge.allowed(uri.toString()))
+            if (tab.pending != null && request.isForMainFrame() && uri.toString().equals(probe))
+                return null;
+            if ((protectedWindow || request.isForMainFrame()) && !allowed(uri.toString()))
                 return blocked();
             if (!tab.secret && filtering
                     && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
@@ -730,7 +878,25 @@ public final class BrowserActivity extends ComponentActivity {
         }
         @Override
         public void onPageFinished(WebView view, String url) {
-            if (tabs.get(tab.id) != tab || !url.equals(view.getUrl()) || !bridge.allowed(url))
+            if (protectedWindow && tabs.get(tab.id) == tab && url.equals(probe)
+                    && url.equals(view.getUrl())) {
+                if (tab.pending == null) {
+                    ui("protectedHome", "id", tab.id);
+                    return;
+                }
+                if (!routeReady || !marker.equals(view.getTitle())) {
+                    tab.reject();
+                    return;
+                }
+                String next = tab.pending;
+                tab.verified = true;
+                tab.pending = null;
+                view.clearHistory();
+                view.loadUrl(next);
+                view.setVisibility(View.VISIBLE);
+                return;
+            }
+            if (tabs.get(tab.id) != tab || !url.equals(view.getUrl()) || !allowed(url) || tab.failed)
                 return;
             if (!tab.secret)
                 tab.extensions.finish(view, extensionScripts);
@@ -744,7 +910,7 @@ public final class BrowserActivity extends ComponentActivity {
         }
         @Override
         public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
-            if (bridge.allowed(url) && !tab.loading && !url.equals(tab.location)) {
+            if (allowed(url) && !tab.loading && !url.equals(tab.location)) {
                 if (tab == shown)
                     exchange(NativeBridge.NAVIGATION, "", 0);
                 tab.document = ++nextDocument;
@@ -754,11 +920,28 @@ public final class BrowserActivity extends ComponentActivity {
         }
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (!request.isForMainFrame() || !request.getUrl().toString().equals(view.getUrl()))
+            if (!request.isForMainFrame() || tabs.get(tab.id) != tab)
+                return;
+            String failedUrl = request.getUrl().toString();
+            if (tab.pending != null) {
+                if (failedUrl.equals(probe))
+                    view.post(() -> {
+                        if (tabs.get(tab.id) == tab && tab.pending != null)
+                            tab.reject();
+                    });
+                return;
+            }
+            // For a failed SOCKS connection getUrl() can still point at the
+            // preceding document. Match the current request as well.
+            if (!failedUrl.equals(tab.requested) && !failedUrl.equals(view.getUrl()))
                 return;
             tab.failed = true;
             tab.loading = false;
-            tab.state(false);
+            tab.location = tab.requested = failedUrl;
+            view.post(() -> {
+                if (tabs.get(tab.id) == tab && tab.failed)
+                    tab.state(false);
+            });
         }
         @Override
         public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
@@ -785,7 +968,7 @@ public final class BrowserActivity extends ComponentActivity {
         }
         @Override
         public boolean onCreateWindow(WebView view, boolean dialog, boolean gesture, Message result) {
-            if (tab == null || !gesture || shown != tab || !layer.available())
+            if (protectedWindow || tab == null || !gesture || shown != tab || !layer.available())
                 return false;
             WebView popup = new WebView(BrowserActivity.this);
             popup.getSettings().setJavaScriptEnabled(false);
@@ -804,7 +987,7 @@ public final class BrowserActivity extends ComponentActivity {
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
                     String url = request.getUrl().toString();
-                    if (!consumed && shown == tab && request.isForMainFrame() && bridge.allowed(url)) {
+                    if (!consumed && shown == tab && request.isForMainFrame() && allowed(url)) {
                         consumed = true;
                         ui("popup", "id", tab.id, "url", url);
                     }
@@ -837,7 +1020,7 @@ public final class BrowserActivity extends ComponentActivity {
 
         @Override
         public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> reply, FileChooserParams params) {
-            if (picker != null || (tab != null && (shown != tab || !layer.available())))
+            if (protectedWindow || picker != null || (tab != null && (shown != tab || !layer.available())))
                 return false;
             picker = reply;
             pickerOwner = view;
@@ -872,7 +1055,7 @@ public final class BrowserActivity extends ComponentActivity {
     }
 
     private void confirmDownload(Tab tab, String url, String disposition, String mime) {
-        if (tab != shown || !bridge.allowed(url) || !layer.available())
+        if (protectedWindow || tab != shown || !allowed(url) || !layer.available())
             return;
         String guessed = URLUtil.guessFileName(url, disposition, mime).replaceAll("[^\\p{L}\\p{N}_. -]", "_");
         if (guessed.trim().isEmpty() || guessed.equals(".") || guessed.equals(".."))
@@ -931,8 +1114,12 @@ public final class BrowserActivity extends ComponentActivity {
             return;
         }
         shell.evaluateJavascript("window.__velaBack?.() === true", result -> {
-            if (!"true".equals(result))
-                moveTaskToBack(true);
+            if (!"true".equals(result)) {
+                if (protectedWindow)
+                    finish();
+                else
+                    moveTaskToBack(true);
+            }
         });
     }
 

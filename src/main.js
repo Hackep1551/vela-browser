@@ -1,3 +1,5 @@
+import { createSearch } from './search.js';
+import { filterSettings, jumpTo, syncSection } from './settings.js';
 import { createBrowser } from './desktop.js';
 import { limits } from './transfer.js';
 import { $, $$, esc, icon, fav, themes, layouts, starts, tints } from './kit.js';
@@ -18,7 +20,9 @@ import {
   privateMode,
   createSpace,
   isBookmarked,
-  matches,
+  onionPage,
+  searchTerm,
+  internal,
   openSet,
   groups,
 } from './model.js';
@@ -48,10 +52,7 @@ const body = document.body,
 let desktop,
   stack = [],
   snackTimer,
-  blurTimer,
-  dropdown,
-  input,
-  highlight = -1,
+  search,
   dragging;
 const narrow = matchMedia('(max-width: 760px)');
 for (const [id, url] of Object.entries(LIB.assets)) body.style.setProperty('--' + id, 'url("' + url + '")');
@@ -72,6 +73,10 @@ function sync() {
   body.classList.toggle('show-sidebar', s.mobile && narrow.matches);
   body.classList.toggle('quiet', !s.settings.smooth);
   body.classList.toggle('incognito', privateMode());
+  body.classList.toggle('on-settings', current().id === 'settings');
+  body.classList.toggle('on-protected', !!active().route);
+  body.classList.toggle('route-error', s.route?.phase === 'error');
+  body.classList.toggle('route-connecting', s.route?.phase === 'connecting');
   document.title = `Vela · ${themes[s.theme].title} — ${privateMode() ? 'Приватная вкладка' : current().title}`;
 }
 function render(kind = 'page') {
@@ -106,9 +111,18 @@ function render(kind = 'page') {
     selected?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   if (boxes) moveTabs(boxes);
   desktop.update();
+  if (s.frame && !s.mac && !$('.frame-edges')) {
+    const edges = document.createElement('div');
+    edges.className = 'frame-edges';
+    edges.setAttribute('aria-hidden', 'true');
+    edges.innerHTML = ['north', 'northWest', 'northEast', 'south', 'southEast', 'southWest', 'west', 'east']
+      .map((edge) => `<div data-edge="${edge}"></div>`)
+      .join('');
+    document.body.append(edges);
+  }
   if (kind === 'chrome' || kind === 'reorder') return;
   renderPage();
-  if (kind !== 'instant' && kind !== 'theme') appear($('.start,.studio'));
+  if (kind !== 'instant' && kind !== 'theme') appear($('.start,.studio,.preferences'));
 }
 function changeLook(changes, preferences = {}, editing = false) {
   const query = $('#query')?.value;
@@ -169,7 +183,10 @@ function stage() {
 drawer.addEventListener('close', stage);
 window.addEventListener('resize', stage);
 function showPanel(type, fromChild = false) {
+  if (type === 'settings') return openSettings();
+  if (type === 'engine') return search.enginesMenu();
   dismissSuggest();
+  desktop.send('focus');
   const entering = !drawer.open || drawerClosing();
   if (entering) stack = [];
   if (stack.length && stack.at(-2) === type) stack.pop();
@@ -258,10 +275,8 @@ function dismiss() {
   if (dialog.open && modalClosing) hideModal(true);
   if (dialog.open) hideModal();
   else if (drawer.open) closeDrawer();
-  else if (dropdown) {
-    input?.blur();
-    dismissSuggest();
-  } else if (s.mobile) {
+  else if (search.open()) search.dismiss();
+  else if (s.mobile) {
     s.mobile = false;
     sync();
   }
@@ -271,10 +286,13 @@ for (const el of [drawer, dialog]) {
     e.preventDefault();
     dismiss();
   });
-  el.addEventListener('click', (e) => {
+  el.addEventListener('pointerdown', (e) => {
     if (e.target !== el) return;
     const r = el.getBoundingClientRect();
-    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dismiss();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      e.preventDefault();
+      dismiss();
+    }
   });
 }
 function focusSearch(url = false) {
@@ -282,75 +300,23 @@ function focusSearch(url = false) {
   const field = url ? $('#urlbar') : $('#query') || $('#urlbar');
   field.focus({ preventScroll: true });
   field.select();
-  if (!dropdown) suggest(field);
+  if (!search.open()) search.suggest(field);
 }
 function dismissSuggest() {
-  clearTimeout(blurTimer);
-  dropdown?.remove();
-  if (input) {
-    input.removeAttribute('aria-expanded');
-    input.removeAttribute('aria-controls');
-    input.removeAttribute('aria-activedescendant');
-  }
-  dropdown = null;
-  input = null;
-  highlight = -1;
-}
-function suggest(field) {
-  if (input !== field) dismissSuggest();
-  desktop.schedule();
-  input = field;
-  const address = field.id === 'urlbar';
-  const q = address && [current().url, 'vela://private'].includes(field.value) ? '' : field.value.trim();
-  const { out } = matches(q);
-  const init = !dropdown;
-  if (init) {
-    dropdown = document.createElement('div');
-    dropdown.className = 'suggest';
-    dropdown.id = 'suggestions';
-    dropdown.setAttribute('role', 'listbox');
-    dropdown.setAttribute('aria-label', 'Подсказки');
-    dropdown.addEventListener('pointerdown', (e) => {
-      if (e.pointerType !== 'touch') e.preventDefault();
-    });
-    body.append(dropdown);
-  }
-  const r = field.parentElement.getBoundingClientRect();
-  const w = Math.min(Math.max(318, r.width), innerWidth - 24),
-    left = Math.max(12, Math.min(innerWidth - 12 - w, r.left));
-  const above = innerHeight - r.bottom < 190 && r.top > innerHeight - r.bottom;
-  Object.assign(dropdown.style, {
-    left: left + 'px',
-    top: above ? 'auto' : r.bottom + 6 + 'px',
-    bottom: above ? innerHeight - r.top + 6 + 'px' : 'auto',
-    width: w + 'px',
-    maxHeight: Math.max(114, (above ? r.top : innerHeight - r.bottom) - 20) + 'px',
-  });
-  const row = (cmd, id, name, label) =>
-    `<button role="option" aria-selected="false" data-do="${cmd}">${fav(id, 18)}<span>${esc(name)}</span><small>${esc(label)}</small>${icon('ArrowUpRight', 14)}</button>`;
-  dropdown.innerHTML =
-    (q ? row('submit', 'search', q, 'Перейти') : '') +
-      out
-        .slice(0, q ? 4 : 5)
-        .map((o) => row(o.cmd, o.p.id, o.p.title, o.type))
-        .join('') || row('new', 'home', 'Новая вкладка', '');
-  $$('button', dropdown).forEach((el, i) => (el.id = 'option' + i));
-  highlight = -1;
-  field.setAttribute('aria-expanded', 'true');
-  field.setAttribute('aria-controls', dropdown.id);
-  field.removeAttribute('aria-activedescendant');
-  if (init) appear(dropdown, above ? -1 : 1);
+  search?.close();
 }
 function go(p) {
   desktop.navigate(p);
 }
-function submit() {
-  const field = input || $('#query') || $('#urlbar');
+function submit(field = search.field() || $('#query') || $('#urlbar')) {
   if (!field.value.trim()) {
     focusSearch();
     return;
   }
-  if (field.id === 'urlbar' && (current().url === field.value || field.value === 'vela://private')) {
+  if (
+    field.id === 'urlbar' &&
+    (current().url === field.value || ['vela://private', 'vela://protected'].includes(field.value))
+  ) {
     field.blur();
     dismissSuggest();
     return;
@@ -358,40 +324,29 @@ function submit() {
   if (onionAddress(field.value.trim())) {
     field.blur();
     dismissSuggest();
-    showPanel('privacy');
-    toast('Адреса .onion открывайте в Tor Browser');
+    const target = onionPage(field.value);
+    if (target && active().route && s.route?.tor) go(target);
+    else if (target && !active().route) desktop.routes.start(null, target);
+    else {
+      showPanel('privacy');
+      toast(target ? 'Для адресов .onion выберите Tor' : 'Проверьте адрес .onion');
+    }
     return;
   }
   go(parseEntry(field.value));
 }
-document.addEventListener('focusin', (e) => {
-  if (e.target.matches('#query,#urlbar')) {
-    clearTimeout(blurTimer);
-    if (e.target.id === 'urlbar') e.target.select();
-    suggest(e.target);
-  } else if (dropdown && !dropdown.contains(e.target)) dismissSuggest();
-});
-document.addEventListener('focusout', (e) => {
-  if (e.target.matches('#urlbar,#query,.suggest button')) {
-    clearTimeout(blurTimer);
-    blurTimer = setTimeout(() => {
-      if (!dropdown?.contains(document.activeElement) && !document.activeElement?.matches('#urlbar,#query')) {
-        dismissSuggest();
-        if ($('#urlbar')) $('#urlbar').value = $('#urlbar').defaultValue;
-      }
-    }, 130);
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'library-filter') updateLibrary();
+  if (e.target.id === 'prefs-filter') {
+    active().filter = e.target.value;
+    filterSettings(e.target.value);
   }
 });
-document.addEventListener('input', (e) => {
-  if (e.target.matches('#query,#urlbar')) suggest(e.target);
-  if (e.target.id === 'library-filter') updateLibrary();
-});
-document.addEventListener('pointerdown', (e) => {
-  if (dropdown && !e.target.closest('.suggest,.home-search,.address')) dismissSuggest();
-  if (e.target.closest('.enter')) e.preventDefault();
-});
-window.addEventListener('resize', () => {
-  if (input) suggest(input);
+web.addEventListener('scroll', () => {
+  if (current().id === 'settings' && $('#prefs-filter')) {
+    active().scroll = web.scrollTop;
+    syncSection();
+  }
 });
 narrow.addEventListener('change', () => {
   s.mobile = false;
@@ -405,14 +360,32 @@ function addTab(priv) {
   dismissAll();
   newTab(page('home'), priv);
   render('tabs');
-  {
-    const url = $('#urlbar');
-    url.focus({ preventScroll: true });
-    url.select();
-    dismissSuggest();
+  desktop.send('focus');
+}
+function openSettings() {
+  if (s.protectedWindow) return;
+  const existing = space().tabs.find((t) => current(t).id === 'settings');
+  if (existing) return activate(existing.uid);
+  if (!desktop.canAdd()) return toast('Закройте несколько вкладок');
+  dismissAll();
+  newTab(page('settings'), false);
+  render('tabs');
+}
+function endRoute() {
+  const currentSpace = s.space;
+  dismissAll();
+  for (const [index, sp] of s.spaces.entries()) {
+    s.space = index;
+    for (const t of sp.tabs.filter((t) => t.route)) {
+      desktop.close(t);
+      drop(t.uid);
+    }
   }
+  s.space = currentSpace;
+  render('tabs');
 }
 function closeTab(uid) {
+  if (!space().tabs.some((t) => t.uid === uid && !t.empty)) return;
   desktop.close(space().tabs.find((t) => t.uid === uid));
   const on = active().uid === uid,
     undo = drop(uid);
@@ -420,7 +393,7 @@ function closeTab(uid) {
   else dismissAll();
   render(on ? 'tabs' : 'chrome');
   if (undo) toast('Вкладка закрыта', 'restore');
-  else toast('Приватная вкладка закрыта');
+  else if (!s.protectedWindow) toast('Приватная вкладка закрыта');
 }
 function activate(uid) {
   if (!space().tabs.some((t) => t.uid === uid)) return;
@@ -433,7 +406,7 @@ function activate(uid) {
 }
 function bookmark() {
   if (privateMode()) return;
-  if (current().id === 'home') {
+  if (internal(current())) {
     showPanel('bookmarks');
     return;
   }
@@ -466,6 +439,29 @@ function action(raw) {
     return;
   }
   switch (cmd) {
+    case 'frame':
+      desktop.send('window', { action: key });
+      break;
+    case 'section':
+      jumpTo(key);
+      break;
+    case 'settings':
+      openSettings();
+      break;
+    case 'engine':
+      search.enginesMenu();
+      break;
+    case 'query':
+    case 'forgetQuery':
+      search.pick(i, cmd === 'forgetQuery');
+      break;
+    case 'repeatQuery':
+      if (s.queries[i]) go(parseEntry(s.queries[i]));
+      break;
+    case 'delQuery':
+      s.queries.splice(i, 1);
+      refreshPanel();
+      break;
     case 'dismiss':
       dismiss();
       break;
@@ -506,11 +502,7 @@ function action(raw) {
       changeLook({ layout: s.layout === 'top' ? 'side' : 'top' });
       break;
     case 'engineSet':
-      s.settings.engine = key;
-      remember();
-      closeDrawer();
-      render('instant');
-      toast('Поиск · ' + engines[key][0]);
+      search.selectEngine(key);
       break;
     case 'collapse':
       changeLook({ layout: s.layout === 'mini' ? 'side' : 'mini' });
@@ -524,6 +516,12 @@ function action(raw) {
       addTab(privateMode());
       break;
     case 'private':
+      if (active().route && !s.protectedWindow) {
+        dismissAll();
+        newTab(page('home'), true, null);
+        render('tabs');
+        break;
+      }
       addTab(true);
       break;
     case 'restore':
@@ -555,9 +553,6 @@ function action(raw) {
     case 'visit':
       go(s.history[i]);
       break;
-    case 'goto':
-      go(matches('').source[i]);
-      break;
     case 'submit':
       submit();
       break;
@@ -581,10 +576,13 @@ function action(raw) {
       render('chrome');
       refreshPanel();
       break;
-    case 'delhistory':
+    case 'delhistory': {
+      const query = searchTerm(s.history[i]?.url);
+      if (query) s.queries = s.queries.filter((q) => q.toLowerCase() !== query.toLowerCase());
       s.history.splice(i, 1);
       refreshPanel();
       break;
+    }
     case 'delfast':
       s.quick.splice(i, 1);
       render('instant');
@@ -592,6 +590,7 @@ function action(raw) {
       break;
     case 'wipeNow':
       s.history = [];
+      s.queries = [];
       s.closed = [];
       hideModal();
       refreshPanel();
@@ -601,12 +600,13 @@ function action(raw) {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-do]');
   if (el && !el.disabled) action(el.dataset.do);
-  else if (e.target.matches('#query,#urlbar') && !dropdown) suggest(e.target);
+  else if (e.target.matches('#query,#urlbar') && !search.open()) search.suggest(e.target);
 });
 document.addEventListener('change', (e) => {
   const key = e.target.dataset.pref;
   if (!key) return;
   s.settings[key] = e.target.checked;
+  for (const mirror of $$('[data-pref]')) if (mirror.dataset.pref === key) mirror.checked = e.target.checked;
   remember();
   sync();
   if (['shortcuts', 'minimal', 'calm'].includes(key)) {
@@ -625,6 +625,20 @@ document.addEventListener('change', (e) => {
 document.addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target;
+  if (form.dataset.form === 'proxy') {
+    const value = $('#proxy-address', form).value.trim();
+    if (
+      !/^(?:socks5:\/\/)?(?:\[[a-f\d:]+\]|[a-z0-9.-]+):\d{1,5}$/i.test(value) ||
+      !Number(value.split(':').at(-1)) ||
+      Number(value.split(':').at(-1)) > 65535
+    ) {
+      $('.proxy-error', form).textContent = 'Укажите адрес и порт от 1 до 65535.';
+      return;
+    }
+    form.reset();
+    desktop.routes.start(value);
+    return;
+  }
   const values = new FormData(form),
     name = values.get('name')?.trim();
   const fail = (t) => ($('#error').textContent = t);
@@ -632,7 +646,8 @@ document.addEventListener('submit', (e) => {
   switch (form.dataset.form) {
     case 'add': {
       const p = parseEntry(values.get('address'));
-      if (!p || ['search', 'home'].includes(p.id)) return fail('Введите адрес сайта, например example.com.');
+      if (!p || ['search', 'home', 'settings'].includes(p.id))
+        return fail('Введите адрес сайта, например example.com.');
       if (s.quick.find((it) => it.url === p.url)) return fail('Такой ярлык уже есть.');
       s.quick.push({ ...p, name });
       s.settings.shortcuts = true;
@@ -658,7 +673,7 @@ document.addEventListener('submit', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
-  const edit = e.target.matches('input,textarea'),
+  const edit = e.target.matches('input,textarea,select') || e.target.isContentEditable,
     control = e.metaKey || e.ctrlKey;
   const doIt = (fn) => {
     e.preventDefault();
@@ -666,7 +681,7 @@ document.addEventListener('keydown', (e) => {
   };
   if (e.key === 'Escape') {
     return doIt(() => {
-      if (dialog.open || drawer.open || s.mobile || dropdown) dismiss();
+      if (dialog.open || drawer.open || s.mobile || search.open()) dismiss();
       else if (edit) e.target.blur();
     });
   }
@@ -674,23 +689,28 @@ document.addEventListener('keydown', (e) => {
     return doIt(() => (drawer.open && topPanel() === 'appearance' ? dismiss() : showPanel('appearance')));
   if (dialog.open || drawer.open) return;
   if (desktop.keyboard(e)) return;
-  if (dropdown && e.target === input && ['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) {
-    const options = $$('button', dropdown);
-    if (e.key === 'Enter') return doIt(() => (highlight >= 0 ? options[highlight].click() : submit()));
-    return doIt(() => {
-      highlight =
-        highlight < 0
-          ? e.key === 'ArrowDown'
-            ? 0
-            : options.length - 1
-          : (highlight + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
-      options.forEach((el, i) => el.setAttribute('aria-selected', String(i === highlight)));
-      options[highlight].scrollIntoView({ block: 'nearest' });
-      input.setAttribute('aria-activedescendant', options[highlight].id);
-    });
-  }
+  if (search.keyboard(e)) return;
   if (e.key === 'Enter' && e.target.matches('#query,#urlbar')) return doIt(submit);
 
+  if (
+    !edit &&
+    !control &&
+    !e.altKey &&
+    !s.mobile &&
+    !search.open() &&
+    current().id === 'home' &&
+    $('#query') &&
+    !e.target.closest('#assistant,dialog,#wallet-dialog,.prefs-side') &&
+    e.key.length === 1 &&
+    (e.key !== ' ' || !e.target.closest('button'))
+  ) {
+    return doIt(() => {
+      const field = $('#query');
+      field.focus({ preventScroll: true });
+      field.setRangeText(e.key, field.selectionStart, field.selectionEnd, 'end');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
   if ((e.code === 'Slash' && !edit && !e.altKey) || (control && e.code === 'KeyL'))
     return doIt(() => focusSearch(true));
   if (control && e.code === 'KeyK') return doIt(() => focusSearch());
@@ -706,6 +726,22 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+function caption() {
+  const b = $('[data-do="frame:maximize"]');
+  if (!b) return;
+  b.title = s.maximized ? 'Восстановить' : 'Развернуть';
+  b.setAttribute('aria-label', b.title);
+  b.innerHTML = icon(s.maximized ? 'Copy' : 'Square', 12);
+}
+document.addEventListener('mousedown', (e) => {
+  if (!s.frame || e.button !== 0 || dialog.open || drawer.open) return;
+  const edge = e.target.dataset.edge;
+  if (!edge && !e.target.matches('[data-drag],.horizontal,.tablist,.toolbar')) return;
+  if (!edge && e.target.matches('.tablist') && s.layout !== 'top') return;
+  e.preventDefault();
+  dismissSuggest();
+  desktop.send('window', { action: edge || (e.detail === 2 ? 'maximize' : 'drag') });
+});
 // Pointer tracking keeps the selected tab attached to the cursor, including a quick reversal.
 let suppress = false;
 shell.addEventListener('pointerdown', (e) => {
@@ -774,7 +810,22 @@ shell.addEventListener(
   { passive: false }
 );
 window.addEventListener('hashchange', () => resetLook(location.hash.slice(1)));
+search = createSearch({
+  send: (...args) => desktop.send(...args),
+  schedule: () => desktop?.schedule(),
+  submit,
+  save: () => desktop.save(),
+  choose(id) {
+    s.settings.engine = id;
+    remember();
+    render('instant');
+  },
+});
 desktop = createBrowser({
+  suggestions: search.receive,
+  openSettings,
+  endRoute,
+  caption,
   render,
   toast,
   dismissAll,

@@ -3,6 +3,7 @@ import { createExtensions } from './extensions.js';
 import { createUpdates } from './updates.js';
 import { createAssistant } from './assistant.js';
 import { createWallet } from './wallet.js';
+import { createRoutes } from './privacy.js';
 import { createPhoneUI } from './android.js';
 import { limits } from './transfer.js';
 import { $, esc, clock } from './kit.js';
@@ -15,6 +16,10 @@ import {
   space,
   groups,
   realPage,
+  internal,
+  rememberQuery,
+  searchTerm,
+  visibleTabs,
   createSpace,
   tab,
   newTab,
@@ -24,7 +29,7 @@ import { renderPage, tabImage, syncNativeTools } from './view.js';
 const send = (cmd, props = {}) => window.ipc.postMessage(JSON.stringify({ cmd, ...props }));
 const all = () => s.spaces.flatMap((sp) => sp.tabs);
 const lookup = (id) => all().find((t) => t.uid === id);
-const canAdd = (n = 1) => all().length + n <= 128;
+const canAdd = (n = 1) => all().filter((t) => !t.empty).length + n <= 128;
 const key = 'vela-browser.v1';
 const list = (items, n) => (Array.isArray(items) ? items.slice(0, n) : []);
 function safeItem(source) {
@@ -47,8 +52,16 @@ function readProfile() {
   s.settings.savePasswords = data.passwordChoice !== 1 || data.savePasswords !== false;
   s.settings.saveCards = data.saveCards !== false;
   s.history = list(data.history, limits.history).map(safeItem).filter(Boolean);
+  if (Array.isArray(data.queries)) for (const query of list(data.queries, 100)) rememberQuery(query, true);
+  else for (const entry of s.history) rememberQuery(searchTerm(entry.url), true);
   s.bookmarks = list(data.bookmarks, limits.bookmarks).map(safeItem).filter(Boolean);
-  if (Array.isArray(data.quick)) s.quick = list(data.quick, 8).map(safeItem).filter(Boolean);
+  if (Array.isArray(data.quick))
+    s.quick = list(data.quick, 8)
+      .map(safeItem)
+      .filter(
+        (p) =>
+          p && (p.name || !['youtube', 'telegram', 'github', 'figma', 'spotify', 'notion'].includes(p.id))
+      );
   for (const group of list(data.groups, 60).reverse()) {
     const items = list(group?.items, 80).map(safeItem).filter(Boolean);
     if (items.length && typeof group.name === 'string')
@@ -73,10 +86,11 @@ function readProfile() {
 }
 
 function saveProfile() {
+  if (s.protectedWindow) return;
   const { restoreSession, savePasswords, saveCards } = s.settings;
   const spaces = s.spaces.map((sp) => {
     if (!restoreSession) return { name: sp.name };
-    const tabs = sp.tabs.filter((t) => !t.priv);
+    const tabs = visibleTabs(sp).filter((t) => !t.priv && current(t).id !== 'settings');
     return {
       name: sp.name,
       index: Math.max(
@@ -97,6 +111,7 @@ function saveProfile() {
     quick: s.quick,
     groups: groups.filter((g) => g.custom),
     history: s.history.slice(0, limits.history),
+    queries: s.queries,
   };
   localStorage.setItem(key, JSON.stringify(data));
 }
@@ -142,7 +157,7 @@ export function createBrowser(api) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(persist, 180);
   };
-  const webActive = () => current().id !== 'home';
+  const webActive = () => !internal(current());
   function rect(x, y, w, h) {
     const left = Math.max(0, Math.floor(x)),
       top = Math.max(0, Math.floor(y));
@@ -191,13 +206,19 @@ export function createBrowser(api) {
     return areas;
   }
   function open(t, p) {
-    if (!p || p.id === 'home') return;
+    if (!p || internal(p)) return;
+    if (t.route && (s.route?.token !== t.route || s.route.phase !== 'ready')) {
+      t.queued = p;
+      t.idx = 0;
+      return;
+    }
+    if (s.protectedWindow && !t.route) return;
     t.live = true;
     t.error = null;
     t.loading = true;
     t.icon = null;
     t.pending = p.url;
-    send('open', { id: t.uid, private: t.priv, url: p.url });
+    send('open', { id: t.uid, private: t.priv, url: p.url, ...(t.route ? { route: t.route } : {}) });
   }
   function surface() {
     waiting = false;
@@ -210,7 +231,7 @@ export function createBrowser(api) {
       lastFrame = skin + horizontal;
       send('frame', { skin, horizontal });
     }
-    const preview = document.body.classList.contains('customizing') && live;
+    const preview = document.body.classList.contains('customizing') && current().id !== 'home';
     if (preview !== activePreview) {
       activePreview = preview;
       renderPage();
@@ -233,8 +254,13 @@ export function createBrowser(api) {
           masks: masks(),
         }
       : { id: null };
+    if (layout.area && s.frame && !s.maximized && !s.mac) {
+      layout.area.x += 4;
+      layout.area.w = Math.max(1, layout.area.w - 8);
+      layout.area.h = Math.max(1, layout.area.h - 4);
+    }
     layout.private = t.priv;
-    layout.covered = wallet.covers();
+    layout.covered = wallet.covers() || drawer.open || modal.open;
     const fingerprint = JSON.stringify(layout);
     if (fingerprint !== lastLayout) {
       lastLayout = fingerprint;
@@ -302,7 +328,7 @@ export function createBrowser(api) {
       });
   }
   function state(msg, t) {
-    const p = realPage(msg.url, msg.title);
+    const p = realPage(msg.url, msg.title, !!t.route && s.route?.tor);
     if (!p) return;
     const old = t.stack[1],
       previous = t.error;
@@ -343,7 +369,12 @@ export function createBrowser(api) {
       return;
     }
     api.dismissAll();
+    if (p.id === 'settings') {
+      api.openSettings();
+      return;
+    }
     if (p.id === 'home') {
+      if (current(t).id === 'settings') t.stack = [p];
       t.idx = 0;
       api.render();
       return;
@@ -352,9 +383,22 @@ export function createBrowser(api) {
       command('reload');
       return;
     }
-    const next = realPage(p.url, p.title);
+    const next = realPage(p.url, p.title, !!t.route && s.route?.tor);
     if (!next) {
       api.toast('Проверьте адрес сайта');
+      return;
+    }
+    if (current(t).id === 'settings') {
+      if (!canAdd()) return api.toast('Закройте несколько вкладок');
+      newTab(page('home'), false);
+      navigate(p);
+      return;
+    }
+    t.empty = false;
+    if (!t.priv && p.id === 'search') rememberQuery(p.title);
+    if (t.route && s.route?.phase !== 'ready') {
+      t.queued = next;
+      api.toast(s.route?.phase === 'error' ? 'Сначала восстановите соединение' : 'Откроем после подключения');
       return;
     }
     if (!t.live) {
@@ -363,11 +407,16 @@ export function createBrowser(api) {
       t.forward = false;
     }
     t.idx = 1;
+    t.stack[1] = next;
     open(t, next);
     api.render();
   }
   function navigation(action) {
     const t = active();
+    if (action === 'back' && current().id === 'settings') {
+      api.closeTab(t.uid);
+      return;
+    }
     if (action === 'back' && t.idx === 1 && !t.back) {
       t.idx = 0;
       api.render();
@@ -395,7 +444,42 @@ export function createBrowser(api) {
     if ((action === 'back' && !t.back) || (action === 'forward' && !t.forward)) return;
     send('navigate', { id: t.uid, action });
   }
+  const routes = createRoutes({ api: { ...api, navigate }, send, canAdd, close });
   function command(name, i, raw) {
+    if (routes.command(name)) return true;
+    if (
+      s.protectedWindow &&
+      ![
+        'close',
+        'new',
+        'tab',
+        'next',
+        'previous',
+        'info',
+        'tabs',
+        'menu',
+        'privacy',
+        'dismiss',
+        'prevpanel',
+        'back',
+        'forward',
+        'home',
+        'reload',
+        'stop',
+        'engine',
+        'engineSet',
+        'smaller',
+        'larger',
+        'actual',
+        'submit',
+        'query',
+        'protected',
+        'retryRoute',
+        'endRoute',
+        'checkRoute',
+      ].includes(name)
+    )
+      return true;
     if (wallet.command(name) || updates.command(name) || extensions.command(name, raw)) return true;
     const t = active(),
       next = space().tabs;
@@ -461,13 +545,6 @@ export function createBrowser(api) {
       case 'aiSettings':
         api.dismissAll();
         ai.toggle(name === 'aiSettings');
-        break;
-      case 'launchTor':
-        api.dismissAll();
-        send('openTor');
-        break;
-      case 'getTor':
-        navigate(realPage('https://www.torproject.org/download/'));
         break;
       case 'engineDownloads':
         api.dismissAll();
@@ -579,14 +656,25 @@ export function createBrowser(api) {
         sessionReady = true;
         s.version = msg.version;
         s.windows = msg.windows;
+        s.frame = !!msg.frame;
+        s.mac = !!msg.mac;
+        s.maximized = !!msg.maximized;
+        document.body.classList.toggle('maximized', s.maximized);
+        s.tor = msg.tor;
+        document.body.classList.toggle('native-frame', s.frame);
+        document.body.classList.toggle('mac-frame', s.mac);
         s.android = !!msg.android;
         document.body.classList.toggle('android', s.android);
         s.privateSupported = msg.privateSupported;
         if (s.android && !phone) {
           phone = createPhoneUI({ api, ai, wallet, navigation, schedule });
-          api.render('instant');
         }
-        s.tor = msg.tor;
+        if (msg.protected) {
+          queueMicrotask(() => routes.init(msg));
+          schedule();
+          break;
+        }
+        queueMicrotask(() => api.render('instant'));
         updates.init(msg);
         extensions.init(msg);
         wallet.init(msg);
@@ -598,6 +686,25 @@ export function createBrowser(api) {
           }
         }
         schedule();
+        break;
+      case 'maximized':
+        s.maximized = !!msg.value;
+        document.body.classList.toggle('maximized', s.maximized);
+        api.caption();
+        schedule();
+        break;
+      case 'route':
+        routes.event(msg);
+        break;
+      case 'suggestions':
+        api.suggestions(msg);
+        break;
+      case 'protectedHome':
+        if (t?.route) {
+          t.idx = 0;
+          t.loading = false;
+          if (active() === t) api.render();
+        }
         break;
       case 'external':
         if (s.android && !wallet.covers()) {
@@ -621,7 +728,7 @@ export function createBrowser(api) {
       case 'focus':
         if (!t || active() !== t || document.hasFocus()) break;
         if (document.activeElement?.matches('#urlbar,#query')) document.activeElement.blur();
-        if (drawer.open || modal.open || $('#suggestions')) api.dismissAll();
+        if (!drawer.open && !modal.open && $('#suggestions')) api.dismissAll();
         break;
       case 'popup': {
         if (!t || t !== active()) break;
@@ -629,9 +736,9 @@ export function createBrowser(api) {
           api.toast('Закройте несколько вкладок');
           break;
         }
-        const p = realPage(msg.url);
+        const p = realPage(msg.url, '', !!t.route && s.route?.tor);
         if (!p) break;
-        newTab(p, t.priv);
+        newTab(p, t.priv, t.route);
         if (msg.background) {
           open(active(), p);
           space().active = t.uid;
@@ -659,6 +766,7 @@ export function createBrowser(api) {
       case 'error':
         if (t) {
           t.live = false;
+          t.pending = null;
           t.loading = false;
           t.error = msg.message;
           queueTab(t);
@@ -682,16 +790,17 @@ export function createBrowser(api) {
   function saveGroup(name) {
     const pages = new Map();
     for (const t of space().tabs)
-      if (!t.priv && current(t).id !== 'home') pages.set(current(t).url, abbreviated(current(t)));
+      if (!t.priv && !internal(current(t))) pages.set(current(t).url, abbreviated(current(t)));
     if (!pages.size) return 'Сначала откройте хотя бы один сайт в обычной вкладке.';
     if (pages.size > 80) return 'В один набор можно сохранить до 80 адресов.';
     if (groups.filter((g) => g.custom).length >= 60) return 'Сначала удалите один из сохранённых наборов.';
     groups.unshift({ name, items: [...pages.values()], icon: 'Folder', custom: true });
     save();
   }
-  function close(t) {
+  function close(t, keepRoute = false) {
     if (!t) return;
     if (t.live) send('close', { id: t.uid });
+    if (!keepRoute) routes.finish(t);
     t.live = false;
     t.error = null;
     t.icon = null;
@@ -704,6 +813,7 @@ export function createBrowser(api) {
     const control = e.ctrlKey || e.metaKey;
     if (e.altKey && e.ctrlKey) return false;
     const shortcuts = {
+      Comma: 'settings',
       KeyA: e.shiftKey ? 'assistant' : null,
       KeyH: 'history',
       KeyJ: 'downloads',
@@ -736,6 +846,9 @@ export function createBrowser(api) {
   return {
     command,
     navigate,
+    routes,
+    send,
+    save,
     saveGroup,
     keyboard,
     close,

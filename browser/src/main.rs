@@ -13,11 +13,12 @@ mod linux_host;
 #[cfg(target_os = "macos")]
 mod mac_menu;
 mod platform_update;
+mod privacy;
 mod protocol;
 mod secrets;
 #[cfg(any(windows, target_os = "linux", test))]
 mod shortcuts;
-mod tor;
+mod suggestions;
 mod updates;
 #[cfg(not(windows))]
 mod user_scripts;
@@ -111,7 +112,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             )
         })
         .unwrap_or((1280., 800.));
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new();
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use tao::platform::macos::WindowBuilderExtMacOS;
+        builder
+            .with_titlebar_transparent(true)
+            .with_title_hidden(true)
+            .with_fullsize_content_view(true)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_decorations(false);
+    #[cfg(windows)]
+    let builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder.with_undecorated_shadow(true)
+    };
+    let window = builder
         .with_title("Vela")
         .with_visible(false)
         .with_window_icon(Some(icon))
@@ -183,8 +200,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             *flow = ControlFlow::Exit;
             return;
         }
+        let route_deadline = browser.check_routes();
         *flow = closing
-            .or_else(|| check.as_ref().map(|c| c.deadline))
+            .into_iter()
+            .chain(route_deadline)
+            .chain(check.as_ref().map(|c| c.deadline))
+            .min()
             .map(ControlFlow::WaitUntil)
             .unwrap_or(ControlFlow::Wait);
         if check.as_ref().is_some_and(|c| Instant::now() >= c.deadline) {
@@ -210,7 +231,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(Message::ExtensionPanel(call, panel)) => {
                 browser.open_extension(call, panel, _target)
             }
-            Event::WindowEvent {
+            Event::UserEvent(Message::Command(protocol::Command::Window {
+                action: protocol::WindowAction::Close,
+            }))
+            | Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {

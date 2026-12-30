@@ -24,8 +24,8 @@ export const themes = {
   },
   orbit: {
     title: 'Орбита',
-    copy: 'Лента значков и наборы вкладок.',
-    phoneCopy: 'Тёмный фон и наборы вкладок.',
+    copy: 'Лента значков и планета на фоне.',
+    phoneCopy: 'Тёмный фон и планета.',
     icon: 'Orbit',
     layout: 'mini',
     start: 'sets',
@@ -40,7 +40,7 @@ export const layouts = {
 export const starts = {
   clock: ['Часы', 'Clock3'],
   brand: ['Логотип', 'Feather'],
-  sets: ['Наборы', 'Layers'],
+  sets: ['Приветствие', 'Orbit'],
 };
 export function icon(name, size = 18, cls = '') {
   if (!LIB.symbols[name]) throw new Error('Missing icon ' + name);
@@ -69,6 +69,7 @@ const detail = {
 };
 export function fav(id, size = 18) {
   if (id === 'home') return mark(size);
+  if (id === 'settings') return icon('Settings', size);
   if (id === 'private') return icon('EyeOff', size);
   if (id === 'search') return icon('Search', size);
   const item = LIB.logos[id];

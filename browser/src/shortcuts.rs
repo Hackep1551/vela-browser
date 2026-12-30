@@ -4,6 +4,7 @@ pub fn shortcut(key: u32, ctrl: bool, alt: bool, shift: bool) -> Option<&'static
     if ctrl && !alt {
         return Some(match key {
             0x41 if shift => "assistant",
+            0xBC => "settings",
             0x4C => "address",
             0x4B | 0x45 => "search",
             0x54 if shift => "restore",

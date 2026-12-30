@@ -2,7 +2,8 @@
 use crate::windows_host;
 use crate::{
     browser::{Message, Signal, Tx, send},
-    protocol::{Area, Layout, title, web_url},
+    privacy::{self, Endpoint},
+    protocol::{Area, Layout, title},
 };
 use std::{error::Error, path::PathBuf};
 use tao::window::Window;
@@ -64,7 +65,17 @@ impl Host {
     }
 }
 
+#[cfg(windows)]
+struct ProtectedEngine {
+    port: u16,
+    context: WebContext,
+    env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    _folder: tempfile::TempDir,
+}
+
 pub struct Engines {
+    #[cfg(windows)]
+    protected: Option<ProtectedEngine>,
     context: WebContext,
     #[cfg(windows)]
     private_context: WebContext,
@@ -80,9 +91,17 @@ impl Engines {
             private_context: WebContext::new(Some(path.with_file_name("PrivateSites"))),
             #[cfg(windows)]
             private_env: None,
+            #[cfg(windows)]
+            protected: None,
             context: WebContext::new(Some(path)),
             #[cfg(windows)]
             env: None,
+        }
+    }
+    pub fn release_protected(&mut self) {
+        #[cfg(windows)]
+        {
+            self.protected = None;
         }
     }
     pub fn make(
@@ -92,16 +111,33 @@ impl Engines {
         key: u64,
         private: bool,
         testing: bool,
+        endpoint: Option<&Endpoint>,
     ) -> Result<WebView> {
+        if endpoint.is_some() && (!private || !privacy::supported()) {
+            return Err("Protected renderer unavailable".into());
+        }
+        let tor = endpoint.map(|e| e.tor);
         let nav = tx.clone();
         let loads = tx.clone();
         let names = tx.clone();
         let downloads = tx.clone();
         #[cfg(windows)]
-        let context = if private {
-            &mut self.private_context
+        let (context, env) = if let Some(e) = endpoint {
+            if self.protected.as_ref().is_none_or(|v| v.port != e.port) {
+                let folder = tempfile::Builder::new().prefix("Vela-Web-").tempdir()?;
+                self.protected = Some(ProtectedEngine {
+                    port: e.port,
+                    context: WebContext::new(Some(folder.path().to_owned())),
+                    env: None,
+                    _folder: folder,
+                });
+            }
+            let secure = self.protected.as_mut().expect("created context");
+            (&mut secure.context, &mut secure.env)
+        } else if private {
+            (&mut self.private_context, &mut self.private_env)
         } else {
-            &mut self.context
+            (&mut self.context, &mut self.env)
         };
         #[cfg(not(windows))]
         let context = &mut self.context;
@@ -126,13 +162,16 @@ impl Engines {
                 if url == "about:blank" {
                     return true;
                 }
-                let ok = web_url(&url).is_some();
+                if tor.is_some() && url == privacy::TEST_URL {
+                    return true;
+                }
+                let ok = privacy::address(&url, tor).is_some();
                 send(
                     &nav,
                     Message::Page(
                         key,
                         if ok {
-                            Signal::Starting
+                            Signal::Starting(url)
                         } else {
                             Signal::Blocked
                         },
@@ -158,7 +197,26 @@ impl Engines {
                     .unwrap_or_else(|| "Файл".into());
                 send(&downloads, Message::Page(key, Signal::Download(name, ok)));
             });
-        let builder = if private {
+        let builder = if let Some(endpoint) = endpoint {
+            let builder = builder
+                .with_javascript_disabled()
+                .with_download_started_handler(|_, _| false);
+            #[cfg(windows)]
+            {
+                use wry::WebViewBuilderExtWindows;
+                builder.with_additional_browser_args(format!(
+                    "--proxy-server=socks5://127.0.0.1:{} --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" --disable-quic --disable-background-networking --disable-dns-prefetch --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,NetworkPrediction",
+                    endpoint.port
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                builder.with_proxy_config(wry::ProxyConfig::Socks5(wry::ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: endpoint.port.to_string(),
+                }))
+            }
+        } else if private {
             builder
         } else {
             builder.with_initialization_script_for_main_only(crate::forms::watch(testing), true)
@@ -168,7 +226,7 @@ impl Engines {
         let builder = {
             let pop = tx.clone();
             builder.with_new_window_req_handler(move |url, _| {
-                if let Some(url) = web_url(&url) {
+                if let Some(url) = privacy::address(&url, tor) {
                     send(&pop, Message::Page(key, Signal::Popup(url, false)));
                 }
                 wry::NewWindowResponse::Deny
@@ -178,11 +236,7 @@ impl Engines {
         let builder = {
             use wry::WebViewBuilderExtWindows;
             let builder = builder.with_browser_extensions_enabled(!private);
-            match if private {
-                &self.private_env
-            } else {
-                &self.env
-            } {
+            match &*env {
                 Some(env) => builder.with_environment(env.clone()),
                 None => builder,
             }
@@ -191,18 +245,25 @@ impl Engines {
         #[cfg(windows)]
         {
             use wry::WebViewExtWindows;
-            let env = if private {
-                &mut self.private_env
-            } else {
-                &mut self.env
-            };
             if env.is_none() {
                 *env = Some(view.environment())
             }
-            windows_host::attach(&view, key, tx, private)?;
+            windows_host::attach(&view, key, tx, private, tor)?;
         }
         #[cfg(target_os = "linux")]
-        crate::linux_host::attach(&view, key, tx);
+        {
+            if endpoint.is_some() {
+                use webkit2gtk::{SettingsExt, WebViewExt};
+                use wry::WebViewExtUnix;
+                let settings = view.webview().settings().ok_or("No WebKit settings")?;
+                settings.set_enable_javascript(false);
+                settings.set_enable_webrtc(false);
+                settings.set_enable_media_stream(false);
+                #[allow(deprecated)]
+                settings.set_enable_dns_prefetching(false);
+            }
+            crate::linux_host::attach(&view, key, tx);
+        }
         Ok(view)
     }
 }

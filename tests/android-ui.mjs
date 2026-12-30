@@ -116,9 +116,29 @@ try {
     await page.goto(url + '#' + theme);
     await q('#phone-bar').waitFor();
     assert.equal(await q('body').getAttribute('data-theme'), theme);
-    assert.equal(await count(), '1');
+    assert.equal(await count(), '0');
     assert.equal(await q('.tablist:visible').count(), 0);
     await checkFit('home ' + width);
+    if (width === 390) {
+      await q('#query').fill('пирог с капустой');
+      await page.setViewportSize({ width, height: 425 });
+      await q('.engine').tap();
+      await q('#engine-menu').waitFor();
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'query');
+      const button = await q('.engine').boundingBox();
+      const popup = await q('#engine-menu').boundingBox();
+      assert.ok(popup.y >= 0 && popup.y + popup.height <= 425);
+      assert.ok(
+        Math.min(Math.abs(popup.y + popup.height - button.y), Math.abs(popup.y - button.y - button.height)) <
+          20
+      );
+      await q('#engine-menu [data-do="engineSet:yandex"]').tap();
+      assert.equal(await q('#query').inputValue(), 'пирог с капустой');
+      assert.equal(await q('#engine-menu').count(), 0);
+      await page.setViewportSize({ width, height });
+      await q('#query').fill('');
+      await page.keyboard.press('Escape');
+    }
     if (width === 320 || height < 400) {
       await tap('menu');
       await inMenu('extensions');
@@ -151,12 +171,7 @@ try {
       await q('#drawer').waitFor({ state: 'hidden' });
     }
     if (theme === 'orbit') {
-      const gap = await page.evaluate(
-        () =>
-          document.querySelector('.theme-pick').getBoundingClientRect().top -
-          document.querySelector('.sets').getBoundingClientRect().bottom
-      );
-      assert.ok(gap >= 8, 'Theme picker covers tab groups at ' + width);
+      assert.equal(await q('.theme-pick,.sets,.foot').count(), 0);
       await tap('menu');
       await inMenu('appearance');
       assert.equal(await q('#drawer [data-do^="layout:"]').count(), 0);
@@ -218,13 +233,13 @@ try {
   await tap('menu');
   await inMenu('private');
   assert.match(await q('#snack').innerText(), /WebView/);
-  assert.equal(await count(), '1');
+  assert.equal(await count(), '0');
   assert.equal(await q('body.incognito').count(), 0);
   await page.keyboard.press('Escape');
   await q('#drawer').waitFor({ state: 'hidden' });
   await tap('menu');
   await inMenu('settings');
-  await inMenu('importData');
+  await q('.preferences [data-do=importData]').tap();
   assert.equal(await q('#wallet [data-wallet=profiles]').count(), 0);
   assert.equal(await q('#wallet [data-wallet=file]').count(), 1);
   assert.equal(await q('#wallet [data-wallet=csv]').count(), 1);

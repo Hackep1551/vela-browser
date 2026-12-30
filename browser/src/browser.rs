@@ -2,7 +2,8 @@
 use crate::windows_host;
 use crate::{
     engine::{self, Engines, Host},
-    protocol::{Command, Id, Layout, MAX_TABS, Navigation, VERSION, web_url},
+    privacy,
+    protocol::{Command, Id, Layout, MAX_TABS, Navigation, VERSION},
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +24,8 @@ pub enum Message {
     Command(Command),
     Page(u64, Signal),
     Warm,
+    Route(crate::privacy::Event),
+    Suggestions(Value),
     Wallet(crate::wallet::Event),
     Form(crate::forms::Event),
     Release(crate::updates::ResultState),
@@ -41,7 +44,7 @@ pub enum Message {
 }
 #[derive(Debug)]
 pub enum Signal {
-    Starting,
+    Starting(String),
     Changed,
     Finished(Option<&'static str>),
     Blocked,
@@ -59,7 +62,17 @@ pub enum Signal {
     Crashed,
 }
 
+struct Probe {
+    deadline: Instant,
+    marker: String,
+    verified: bool,
+    loaded: bool,
+}
+
 struct Guest {
+    route: Option<u64>,
+    tor: Option<bool>,
+    probe: Option<Probe>,
     #[cfg(not(windows))]
     user_scripts: crate::user_scripts::UserScripts,
     key: u64, // unique to this renderer, even if a closed tab ID is reused
@@ -79,7 +92,17 @@ impl Guest {
             "forward":self.view.can_go_forward().unwrap_or(false)})
     }
     fn refresh_address(&mut self) {
-        if let Some(url) = self.view.url().ok().and_then(|s| web_url(&s)) {
+        // WebKit can report the last committed URL (even the local probe)
+        // while a protected request is pending or has just been refused.
+        if self.route.is_some() && (self.loading || self.error.is_some()) {
+            return;
+        }
+        if let Some(url) = self
+            .view
+            .url()
+            .ok()
+            .and_then(|s| privacy::address(&s, self.tor))
+        {
             self.url = url;
         }
     }
@@ -121,6 +144,8 @@ pub struct Browser {
     pub host: Host,
     tx: Tx,
     generation: u64,
+    suggestions: crate::suggestions::Service,
+    network: crate::privacy::Network,
     placement: Layout,
     visible: Option<Id>,
     startup: Option<String>,
@@ -128,6 +153,7 @@ pub struct Browser {
     forms: crate::forms::Forms,
     wallet: crate::wallet::Wallet,
     ready: bool,
+    maximized: bool,
     checking_updates: bool,
     updater: crate::installer::Updater,
     pending_update: Option<crate::platform_update::Prepared>,
@@ -156,15 +182,21 @@ impl Browser {
             extensions: crate::extensions::Manager::new(&root),
             engines: Engines::new(root.join("Sites")),
             guide: crate::guide::Driver::default(),
-            assistant: crate::assistant::Assistant::new(root, testing || cfg!(feature = "ui-test")),
+            assistant: crate::assistant::Assistant::new(
+                root.clone(),
+                testing || cfg!(feature = "ui-test"),
+            ),
             _interface: interface,
             guests: HashMap::new(),
             spare: None,
             placement: Layout::default(),
+            network: crate::privacy::Network::new(&root),
+            suggestions: Default::default(),
             visible: None,
             startup,
             testing,
             ready: false,
+            maximized: false,
             checking_updates: false,
             updater: Default::default(),
             pending_update: None,
@@ -178,6 +210,9 @@ impl Browser {
             self.pending_update = None;
             self.guide.reset(None, false);
             self.guests.clear();
+            self.suggestions.cancel();
+            self.network.stop(None);
+            self.engines.release_protected();
             self.visible = None;
             self.placement = Layout::default();
             self.host.window.set_title("Vela");
@@ -190,7 +225,7 @@ impl Browser {
         }
         self.ready = true;
         let url = self.startup.take();
-        self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"inAppUpdate":crate::platform_update::ASSET.is_some(),"isolatedScripts":true,"tor":crate::tor::available(),"url":url}));
+        self.push(json!({"kind":"ready","version":VERSION,"testing":self.testing || cfg!(feature="ui-test"),"windows":cfg!(windows),"inAppUpdate":crate::platform_update::ASSET.is_some(),"isolatedScripts":true,"tor":crate::privacy::supported(),"mac":cfg!(target_os="macos"),"frame":true,"maximized":self.host.window.is_maximized(),"url":url}));
         self.push(self.assistant.status());
         if !self.testing || cfg!(target_os = "linux") {
             self.host.window.set_visible(true);
@@ -200,6 +235,13 @@ impl Browser {
         send(&self.tx, Message::Warm);
     }
     pub fn resize(&mut self) {
+        let maximized = self.host.window.is_maximized();
+        if maximized != self.maximized {
+            self.maximized = maximized;
+            if self.ready {
+                self.push(json!({"kind":"maximized","value":maximized}));
+            }
+        }
         let area = self.host.full();
         if area.w > 1 && area.h > 1 {
             let _ = self.ui.set_bounds(area.rect());
@@ -213,6 +255,13 @@ impl Browser {
     }
     pub fn sender(&self) -> Tx {
         self.tx.clone()
+    }
+    #[cfg(windows)]
+    pub fn native_prompts_off(&self) -> bool {
+        !self.guests.is_empty()
+            && self.guests.values().all(|guest| {
+                windows_host::password_prompts_enabled(&guest.view).ok() == Some(false)
+            })
     }
     #[cfg(windows)]
     pub fn password_prompts(&self) -> bool {
@@ -232,12 +281,40 @@ impl Browser {
     fn toast(&self, message: &str) {
         self.push(json!({"kind":"toast","message":message}));
     }
-    fn build(&mut self, private: bool) -> engine::Result<Guest> {
+    pub fn check_routes(&mut self) -> Option<Instant> {
+        let mut next = None;
+        let mut expired = Vec::new();
+        for (&id, tab) in &self.guests {
+            if let Some(probe) = &tab.probe {
+                if probe.deadline <= Instant::now() {
+                    expired.push(id)
+                } else {
+                    next = Some(next.map_or(probe.deadline, |t: Instant| t.min(probe.deadline)));
+                }
+            }
+        }
+        for id in expired {
+            self.guests.remove(&id);
+            if self.visible == Some(id) {
+                self.visible = None;
+            }
+            self.error(
+                id,
+                "Веб-движок не подтвердил работу прокси. Сайт не загружался.",
+            );
+        }
+        next
+    }
+    fn build(&mut self, private: bool, route: Option<u64>) -> engine::Result<Guest> {
         self.generation += 1;
         let key = self.generation;
+        let endpoint = match route {
+            Some(token) => Some(self.network.endpoint(token).ok_or("Route unavailable")?),
+            None => None,
+        };
         let view = self
             .engines
-            .make(&self.host, &self.tx, key, private, self.testing)?;
+            .make(&self.host, &self.tx, key, private, self.testing, endpoint)?;
         #[cfg(not(windows))]
         let user_scripts = {
             let mut scripts = crate::user_scripts::UserScripts::default();
@@ -247,6 +324,14 @@ impl Browser {
             scripts
         };
         Ok(Guest {
+            route,
+            tor: endpoint.map(|e| e.tor),
+            probe: endpoint.map(|e| Probe {
+                deadline: Instant::now() + Duration::from_secs(12),
+                marker: e.marker.clone(),
+                verified: false,
+                loaded: false,
+            }),
             #[cfg(not(windows))]
             user_scripts,
             view,
@@ -260,13 +345,27 @@ impl Browser {
             last_popup: None,
         })
     }
-    fn open(&mut self, id: Id, url: &str, private: bool) {
-        let Some(url) = web_url(url) else {
-            self.error(id, "Проверьте адрес сайта. Нужен HTTP или HTTPS.");
+    fn open(&mut self, id: Id, url: &str, private: bool, route: Option<u64>) {
+        let tor = route
+            .and_then(|token| self.network.endpoint(token))
+            .map(|e| e.tor);
+        if route.is_some() && (!private || tor.is_none()) {
+            self.error(id, "Защищённое соединение недоступно. Сайт не загружался.");
+            return;
+        }
+        let Some(url) = privacy::address(url, tor) else {
+            self.error(
+                id,
+                if tor.is_some() {
+                    "Нужен домен HTTP или HTTPS на порту 80 или 443."
+                } else {
+                    "Проверьте адрес сайта. Нужен HTTP или HTTPS."
+                },
+            );
             return;
         };
         if let Some(tab) = self.guests.get(&id) {
-            if tab.private != private {
+            if tab.private != private || tab.route != route {
                 self.error(id, "Для смены режима откройте новую вкладку.");
                 return;
             }
@@ -276,12 +375,12 @@ impl Browser {
                 return;
             }
             let result = if private {
-                self.build(true)
+                self.build(true, route)
             } else {
                 self.spare
                     .take()
                     .map(Ok)
-                    .unwrap_or_else(|| self.build(false))
+                    .unwrap_or_else(|| self.build(false, None))
             };
             let mut guest = match result {
                 Ok(g) => g,
@@ -297,7 +396,16 @@ impl Browser {
         let tab = self.guests.get_mut(&id).expect("created tab");
         tab.error = None;
         tab.loading = true;
-        if tab.view.load_url(&url).is_err() {
+        if tab.route.is_some() {
+            tab.url.clone_from(&url);
+            tab.title.clear();
+        }
+        let target = if tab.probe.is_some() {
+            privacy::TEST_URL
+        } else {
+            &url
+        };
+        if tab.view.load_url(target).is_err() {
             tab.loading = false;
             self.error(id, "Не удалось открыть адрес.");
             return;
@@ -311,9 +419,23 @@ impl Browser {
         let Some(tab) = self.guests.get_mut(&id) else {
             return;
         };
+        if tab.probe.is_some() {
+            return;
+        }
         let result = match action {
             Navigation::Back => tab.view.go_back(),
             Navigation::Forward => tab.view.go_forward(),
+            Navigation::Reload if tab.route.is_some() && tab.error.is_some() => {
+                // A failed provisional load never entered the WebKit history.
+                // Retrying must not reload the previous document.
+                if let Err(e) = tab.view.load_url(&tab.url) {
+                    Err(e)
+                } else {
+                    tab.error = None;
+                    tab.loading = true;
+                    Ok(())
+                }
+            }
             Navigation::Reload => tab.view.reload(),
             Navigation::Stop => {
                 engine::stop(&tab.view);
@@ -350,6 +472,7 @@ impl Browser {
         let old = self.visible;
         let was_covered = self.placement.covered;
         if old != layout.id || layout.private {
+            self.suggestions.cancel();
             if let Some(reply) = self.forms.reset() {
                 self.push(reply)
             }
@@ -386,7 +509,7 @@ impl Browser {
         {
             // A native child window would otherwise cover the credential dialog.
             // Keep its identity so the consent ticket remains bound to this document.
-            if self.placement.covered {
+            if self.placement.covered || tab.probe.is_some() {
                 let _ = tab.view.set_visible(false);
                 if !was_covered {
                     let _ = self.ui.focus();
@@ -430,7 +553,12 @@ impl Browser {
     }
     fn command(&mut self, command: Command) {
         match command {
-            Command::Open { id, url, private } => self.open(id, &url, private),
+            Command::Open {
+                id,
+                url,
+                private,
+                route,
+            } => self.open(id, &url, private, route),
             Command::Close { id } => {
                 if self.visible == Some(id) {
                     self.arrange(Layout::default(), false);
@@ -442,6 +570,31 @@ impl Browser {
             Command::Zoom { id, scale } => {
                 if let Some(g) = self.guests.get(&id) {
                     let _ = g.view.zoom(scale);
+                }
+            }
+            Command::Window { action } => {
+                use crate::protocol::WindowAction as Action;
+                use tao::window::ResizeDirection;
+                let window = &self.host.window;
+                let edge = match action {
+                    Action::Minimize => return window.set_minimized(true),
+                    Action::Maximize => return window.set_maximized(!window.is_maximized()),
+                    Action::Close => return, // handled by the normal shutdown path in main
+                    Action::Drag => {
+                        let _ = window.drag_window();
+                        return;
+                    }
+                    Action::East => ResizeDirection::East,
+                    Action::North => ResizeDirection::North,
+                    Action::NorthEast => ResizeDirection::NorthEast,
+                    Action::NorthWest => ResizeDirection::NorthWest,
+                    Action::South => ResizeDirection::South,
+                    Action::SouthEast => ResizeDirection::SouthEast,
+                    Action::SouthWest => ResizeDirection::SouthWest,
+                    Action::West => ResizeDirection::West,
+                };
+                if !window.is_maximized() {
+                    let _ = window.drag_resize_window(edge);
                 }
             }
             Command::Focus {} => {
@@ -466,7 +619,7 @@ impl Browser {
                 #[cfg(windows)]
                 {
                     if self.spare.is_none() && !self.guests.values().any(|g| !g.private) {
-                        self.spare = self.build(false).ok();
+                        self.spare = self.build(false, None).ok();
                     }
                     let target = self
                         .guests
@@ -579,14 +732,23 @@ impl Browser {
                     }
                 }
             }
-            Command::OpenTor {} => {
-                if !self.testing && crate::tor::launch().is_ok() {
-                    self.toast("Tor Browser запускается в отдельном окне");
-                } else {
-                    self.toast(
-                        "Tor Browser не запущен. Вкладки Vela используют обычное соединение.",
-                    );
+            Command::Suggest { call, engine, text } => {
+                if !self.placement.private {
+                    self.suggestions.suggest(&self.tx, call, engine, text);
                 }
+            }
+            Command::CancelSuggestions {} => self.suggestions.cancel(),
+            Command::StartRoute { token, proxy } => {
+                if let Some(event) = self.network.start(&self.tx, token, proxy) {
+                    self.push(event)
+                }
+            }
+            Command::StopRoute { token } => {
+                self.guests.retain(|_, g| g.route != Some(token));
+                if self.network.endpoint(token).is_some() {
+                    self.engines.release_protected();
+                }
+                self.network.stop(Some(token));
             }
             Command::Downloads {} => {
                 #[cfg(windows)]
@@ -609,7 +771,7 @@ impl Browser {
     #[cfg(windows)]
     fn regular_view(&mut self) -> Option<&WebView> {
         if self.spare.is_none() && !self.guests.values().any(|g| !g.private) {
-            self.spare = self.build(false).ok();
+            self.spare = self.build(false, None).ok();
         }
         self.guests
             .values()
@@ -690,9 +852,41 @@ impl Browser {
             return;
         };
         let shown = self.visible == Some(id);
+        if let Some(probe) = &mut g.probe {
+            match &signal {
+                Signal::Title(title) if title == &probe.marker => probe.verified = true,
+                Signal::Finished(None) => probe.loaded = true,
+                Signal::Finished(Some(_)) => probe.deadline = Instant::now(),
+                _ => {}
+            }
+            if probe.verified && probe.loaded {
+                g.probe = None;
+                if g.view.load_url(&g.url).is_err() {
+                    self.error(id, "Не удалось открыть сайт через прокси.");
+                }
+                if shown {
+                    self.visible = None;
+                    self.arrange(self.placement.clone(), true);
+                }
+            }
+            return;
+        }
+        if g.route.is_some()
+            && matches!(signal, Signal::Changed | Signal::Finished(None))
+            && g.view.url().is_ok_and(|u| u == privacy::TEST_URL)
+        {
+            if matches!(signal, Signal::Finished(None)) && !g.loading && g.error.is_none() {
+                self.push(json!({"kind":"protectedHome","id":id}));
+            }
+            return;
+        }
         let mut finished = false;
         match signal {
-            Signal::Starting => {
+            Signal::Starting(url) => {
+                if g.route.is_some() && g.url != url {
+                    g.url = url;
+                    g.title.clear();
+                }
                 if shown && let Some(msg) = self.forms.reset() {
                     let _ = self.ui.evaluate_script(&format!("window.__vela?.({msg})"));
                 }
@@ -709,9 +903,9 @@ impl Browser {
                 g.refresh_address();
             }
             Signal::Finished(err) => {
-                g.refresh_address();
                 g.loading = false;
                 g.error = err;
+                g.refresh_address();
                 finished = err.is_none();
             }
             Signal::Title(name) => g.title = name,
@@ -771,6 +965,16 @@ impl Browser {
     pub fn event(&mut self, event: Message) {
         match event {
             Message::Command(c) => self.command(c),
+            Message::Suggestions(reply) => {
+                if !self.placement.private {
+                    self.push(reply);
+                }
+            }
+            Message::Route(result) => {
+                if let Some(event) = self.network.event(result) {
+                    self.push(event)
+                }
+            }
             Message::Page(0, Signal::Key(name)) => {
                 self.push(json!({"kind":"key","name":name,"shell":!cfg!(target_os="macos")}))
             }
@@ -836,7 +1040,7 @@ impl Browser {
             }
             Message::Warm => {
                 if self.spare.is_none() && self.guests.is_empty() {
-                    self.spare = self.build(false).ok();
+                    self.spare = self.build(false, None).ok();
                 }
             }
             Message::Guide(event) => {

@@ -1,5 +1,5 @@
 import { $, btn } from './kit.js';
-import { state as s, active, current, space, privateMode } from './model.js';
+import { state as s, active, current, space, privateMode, visibleTabs } from './model.js';
 
 // On phones, the desktop tab strip is replaced by a thumb-sized switcher.
 // All commands still go through the same local shell and typed native protocol.
@@ -20,7 +20,7 @@ export function createPhoneUI({ api, ai, wallet, navigation, schedule }) {
   function sync() {
     const t = active(),
       home = current().id === 'home';
-    const count = space().tabs.length;
+    const count = visibleTabs().length;
     const number = count > 99 ? '99+' : String(count);
     if (tabs.firstChild.textContent !== number) {
       tabs.firstChild.textContent = number;
@@ -43,9 +43,10 @@ export function createPhoneUI({ api, ai, wallet, navigation, schedule }) {
   });
   window.__velaBack = () => {
     if (wallet.covers()) wallet.dismiss();
-    else if ($('#modal[open],#drawer[open],#suggestions') || s.mobile) api.action('dismiss');
+    else if ($('#modal[open],#drawer[open],#suggestions,#engine-menu') || s.mobile) api.action('dismiss');
     else if (document.body.classList.contains('ai-open')) ai.toggle(false);
     else if (document.activeElement?.matches('input,textarea')) document.activeElement.blur();
+    else if (current().id === 'settings') api.closeTab(active().uid);
     else if (current().id !== 'home') navigation('back');
     else if (space().tabs.length > 1 || privateMode()) api.closeTab(active().uid);
     else return false;

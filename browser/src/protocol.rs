@@ -17,6 +17,12 @@ pub fn internal(url: &str) -> bool {
 }
 
 pub fn web_url(value: &str) -> Option<String> {
+    let url = parse_http(value)?;
+    let host = url.host_str()?.trim_end_matches('.');
+    (host != "onion" && !host.ends_with(".onion")).then(|| url.into())
+}
+
+pub(crate) fn parse_http(value: &str) -> Option<Url> {
     if value.len() > MAX_URL || value.chars().any(char::is_control) {
         return None;
     }
@@ -25,12 +31,10 @@ pub fn web_url(value: &str) -> Option<String> {
     (matches!(url.scheme(), "http" | "https")
         && !host.is_empty()
         && host != "vela.browser"
-        && host != "onion"
-        && !host.ends_with(".onion")
         && url.username().is_empty()
         && url.password().is_none()
         && url.as_str().len() <= MAX_URL)
-        .then(|| url.into())
+        .then_some(url)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -130,6 +134,10 @@ impl Layout {
 pub enum Command {
     Ready {},
     Flushed {},
+    #[cfg(not(target_os = "android"))]
+    Window {
+        action: WindowAction,
+    },
     Frame {
         skin: Skin,
         horizontal: bool,
@@ -141,6 +149,8 @@ pub enum Command {
         id: Id,
         url: String,
         private: bool,
+        #[serde(default)]
+        route: Option<u64>,
     },
     Close {
         id: Id,
@@ -163,7 +173,29 @@ pub enum Command {
     ClearCache {},
     ClearSavedLogins {},
     Downloads {},
-    OpenTor {},
+    #[cfg(target_os = "android")]
+    LaunchProtected {
+        proxy: Option<String>,
+        url: Option<String>,
+        skin: Skin,
+        engine: String,
+    },
+    #[cfg(target_os = "android")]
+    LeaveProtected {},
+    Suggest {
+        call: u64,
+        engine: crate::suggestions::Provider,
+        text: String,
+    },
+    CancelSuggestions {},
+    StartRoute {
+        token: u64,
+        #[serde(default)]
+        proxy: Option<String>,
+    },
+    StopRoute {
+        token: u64,
+    },
     CheckUpdates {},
     Extensions {
         call: u64,
@@ -191,6 +223,23 @@ pub enum Command {
     },
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowAction {
+    Minimize,
+    Maximize,
+    Close,
+    Drag,
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
 #[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Skin {

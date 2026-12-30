@@ -38,6 +38,8 @@ const exe = path.join(env.CARGO_TARGET_DIR, 'release', isWindows ? 'vela.exe' : 
 if (args.has('--check')) run(exe, ['--check'], true);
 if (args.has('--check') || args.has('--extensions')) run(exe, ['--check-extensions'], true);
 if (args.has('--online')) run(exe, ['--check-online'], true);
+if (args.has('--proxy') || (args.has('--check') && !isMac)) run(exe, ['--check-proxy'], true);
+if (args.has('--tor')) run(exe, ['--check-tor'], true);
 if (args.has('--search')) run(exe, ['--check-search'], true);
 
 const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;

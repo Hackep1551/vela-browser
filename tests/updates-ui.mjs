@@ -60,6 +60,7 @@ try {
   await page.goto(shell);
   await q('#query').waitFor();
   assert.equal((await checks()).length, 0);
+  await page.keyboard.press('Control+t');
   await page.keyboard.press('Control+Shift+N');
   await q('.private-tag').waitFor();
   await page.clock.fastForward(11000);
