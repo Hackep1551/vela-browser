@@ -5,6 +5,7 @@ pub enum Message {
     Route(crate::privacy::Event),
     Suggestions(serde_json::Value),
     Wallet(wallet::Event),
+    Devices(crate::devices::Event),
     Form(forms::Event),
     Assistant(assistant::Event),
     Guide(guide::Event),

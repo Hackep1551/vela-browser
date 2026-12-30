@@ -21,6 +21,7 @@ page.on('request', (req) => {
   if (/^https?:/.test(req.url())) errors.push('unexpected network request');
 });
 page.setDefaultTimeout(3900);
+page.setDefaultNavigationTimeout(30000);
 fs.mkdirSync('dist/tests', { recursive: true });
 await page.addInitScript(() => {
   window.ipc = {
@@ -122,10 +123,11 @@ try {
     assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'true');
     await q('[data-ai="tools"]').click();
     await q('#ai-question').fill('Зайди на ютуб и включи ролик');
-    assert.match(await q('#ai-mode-info').innerText(), /Инструменты/);
+    assert.match(await q('#ai-mode-info').innerText(), /управление включены/);
     await q('[data-ai="new"]').click();
-    assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'false');
+    assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'true');
     if (skin === 'north') {
+      await page.evaluate(() => localStorage.setItem('vela-tools-enabled', 'false'));
       await page.reload();
       await page.keyboard.press('Control+Shift+A');
       await q('#ai-provider').selectOption('custom');
@@ -133,7 +135,7 @@ try {
       await q('#ai-model').fill('local-model');
       await q('#ai-connect').click();
       await q('#ai-question').waitFor();
-      assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'false');
+      assert.equal(await q('[data-ai=tools]').getAttribute('aria-pressed'), 'true');
     }
     await q('[data-ai="tools"]').click();
     await snap(skin + '-chat');

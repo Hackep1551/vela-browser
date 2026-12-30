@@ -1,4 +1,4 @@
-//! Optional OS protection of the quick-unlock key. No master password or credential records.
+//! OS protection for independent, named Vela secrets. Never store master passwords here.
 //! OS service calls are made off the browser thread. Never fall back to plain files.
 use std::{io, path::Path};
 use zeroize::Zeroizing;
@@ -7,6 +7,7 @@ pub type Bytes = Zeroizing<Vec<u8>>;
 
 #[derive(Clone)]
 pub struct Store {
+    name: &'static str,
     #[cfg(windows)]
     root: std::path::PathBuf,
     #[cfg(not(windows))]
@@ -15,11 +16,16 @@ pub struct Store {
 
 impl Store {
     pub fn new(root: &Path, isolated: bool) -> Self {
+        Self::named(root, isolated, "wallet")
+    }
+    pub fn named(root: &Path, isolated: bool, name: &'static str) -> Self {
+        assert!(matches!(name, "wallet" | "devices" | "chatgpt"));
         #[cfg(windows)]
         {
             // Checks use a disposable profile including its own DPAPI file.
             let _ = isolated;
             Self {
+                name,
                 root: root.to_owned(),
             }
         }
@@ -27,6 +33,7 @@ impl Store {
         {
             let _ = root;
             Self {
+                name,
                 isolated: isolated.then(Default::default),
             }
         }
@@ -35,7 +42,7 @@ impl Store {
     pub fn load(&self) -> io::Result<Bytes> {
         #[cfg(windows)]
         {
-            let path = self.root.join("wallet-key-v1.dpapi");
+            let path = self.root.join(format!("{}-key-v1.dpapi", self.name));
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(value) => value,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Bytes::default()),
@@ -51,7 +58,7 @@ impl Store {
             if let Some(cell) = &self.isolated {
                 return Ok(cell.lock().map_err(|_| io::ErrorKind::Other)?.clone());
             }
-            native::load()
+            native::load(self.name)
         }
     }
 
@@ -59,7 +66,7 @@ impl Store {
         #[cfg(windows)]
         {
             use std::io::Write;
-            let path = self.root.join("wallet-key-v1.dpapi");
+            let path = self.root.join(format!("{}-key-v1.dpapi", self.name));
             if data.is_empty() {
                 return match std::fs::remove_file(path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -69,7 +76,7 @@ impl Store {
             let cipher = crate::secrets::dpapi(data, true, true)?;
             let temp = self
                 .root
-                .join(format!("wallet-key-{}.tmp", std::process::id()));
+                .join(format!("{}-key-{}.tmp", self.name, std::process::id()));
             let mut f = std::fs::File::create_new(&temp)?;
             let outcome = (|| {
                 f.write_all(&cipher)?;
@@ -88,7 +95,7 @@ impl Store {
                 *cell.lock().map_err(|_| io::ErrorKind::Other)? = Zeroizing::new(data.to_vec());
                 return Ok(());
             }
-            native::replace(data)
+            native::replace(self.name, data)
         }
     }
 }
@@ -96,11 +103,11 @@ impl Store {
 #[cfg(target_os = "android")]
 mod native {
     use super::*;
-    pub fn load() -> io::Result<Bytes> {
-        crate::secrets::read("wallet")
+    pub fn load(name: &str) -> io::Result<Bytes> {
+        crate::secrets::read(name)
     }
-    pub fn replace(data: &[u8]) -> io::Result<()> {
-        crate::secrets::write("wallet", data)
+    pub fn replace(name: &str, data: &[u8]) -> io::Result<()> {
+        crate::secrets::write(name, data)
     }
 }
 
@@ -111,24 +118,26 @@ mod native {
         delete_generic_password, get_generic_password, set_generic_password,
     };
     const SERVICE: &str = "local.vela.browser.autofill";
-    const ITEM: &str = "local-v1";
+    fn item(name: &str) -> &str {
+        if name == "wallet" { "local-v1" } else { name }
+    }
     const NOT_FOUND: i32 = -25300;
-    pub fn load() -> io::Result<Bytes> {
-        match get_generic_password(SERVICE, ITEM) {
+    pub fn load(name: &str) -> io::Result<Bytes> {
+        match get_generic_password(SERVICE, item(name)) {
             Ok(data) => Ok(Zeroizing::new(data)),
             Err(err) if err.code() == NOT_FOUND => Ok(Bytes::default()),
             Err(_) => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
-    pub fn replace(data: &[u8]) -> io::Result<()> {
+    pub fn replace(name: &str, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
-            match delete_generic_password(SERVICE, ITEM) {
+            match delete_generic_password(SERVICE, item(name)) {
                 Ok(()) => Ok(()),
                 Err(err) if err.code() == NOT_FOUND => Ok(()),
                 Err(_) => Err(io::ErrorKind::PermissionDenied.into()),
             }
         } else {
-            set_generic_password(SERVICE, ITEM, data)
+            set_generic_password(SERVICE, item(name), data)
                 .map_err(|_| io::ErrorKind::PermissionDenied.into())
         }
     }
@@ -172,7 +181,13 @@ mod native {
     }
 
     const KEY: *const c_char = c"profile".as_ptr();
-    const PROFILE: *const c_char = c"local-v1".as_ptr();
+    fn profile(name: &str) -> *const c_char {
+        match name {
+            "devices" => c"devices-v1".as_ptr(),
+            "chatgpt" => c"chatgpt-v1".as_ptr(),
+            _ => c"local-v1".as_ptr(),
+        }
+    }
     const END: *const c_char = null();
     struct Schema(*mut c_void);
     impl Schema {
@@ -194,7 +209,7 @@ mod native {
         }
     }
 
-    pub fn load() -> io::Result<Bytes> {
+    pub fn load(name: &str) -> io::Result<Bytes> {
         let schema = Schema::new()?;
         let mut error = null_mut();
         // The schema and all strings outlive the synchronous calls. A null
@@ -205,7 +220,7 @@ mod native {
                 null_mut(),
                 &mut error,
                 KEY,
-                PROFILE,
+                profile(name),
                 END,
             );
             if !error.is_null() {
@@ -220,7 +235,7 @@ mod native {
             Ok(bytes)
         }
     }
-    pub fn replace(data: &[u8]) -> io::Result<()> {
+    pub fn replace(name: &str, data: &[u8]) -> io::Result<()> {
         let schema = Schema::new()?;
         let mut error = null_mut();
         if data.contains(&0) {
@@ -232,7 +247,14 @@ mod native {
         // Secret Service accepts UTF-8. The JSON encoder escapes embedded NUL.
         unsafe {
             let ok = if data.is_empty() {
-                secret_password_clear_sync(schema.0, null_mut(), &mut error, KEY, PROFILE, END)
+                secret_password_clear_sync(
+                    schema.0,
+                    null_mut(),
+                    &mut error,
+                    KEY,
+                    profile(name),
+                    END,
+                )
             } else {
                 secret_password_store_sync(
                     schema.0,
@@ -242,7 +264,7 @@ mod native {
                     null_mut(),
                     &mut error,
                     KEY,
-                    PROFILE,
+                    profile(name),
                     END,
                 )
             };

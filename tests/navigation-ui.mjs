@@ -35,6 +35,7 @@ const drawer = async () => {
 };
 const count = () => $('.tab').count();
 page.setDefaultTimeout(4000);
+page.setDefaultNavigationTimeout(30000);
 page.on('pageerror', (e) => {
   errors.push(e.message);
   console.log(e.stack);

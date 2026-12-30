@@ -205,3 +205,30 @@ fn reject_bad_cards_and_forbid_security_codes() {
         assert!(serde_json::from_value::<Secret>(data).is_err());
     }
 }
+
+#[test]
+fn device_exchange_filters_records_respects_locks_and_never_overwrites_conflicts() {
+    let f = Fixture::new();
+    let mut worker = open(&f.0, false);
+    worker.save(account(LOGIN)).unwrap();
+    let card = || Secret::Card {
+        number: PAN.to_owned(),
+        expiry: "06/36".into(),
+    };
+    let touched = worker.touched;
+    assert!(worker.exchange(true, false, Some(vec![card()])).is_none());
+    let changes = worker
+        .exchange(true, true, Some(vec![account("different"), card(), card()]))
+        .unwrap();
+    assert_eq!((changes.added, changes.conflicts), (1, 1));
+    let only_logins = worker.exchange(true, false, None).unwrap().items;
+    assert_eq!(only_logins.len(), 1);
+    assert!(matches!(&only_logins[0],Secret::Login{password,..} if password==LOGIN));
+    assert_eq!(worker.exchange(false, true, None).unwrap().items.len(), 1);
+    assert_eq!(worker.touched, touched);
+    worker.touched = Instant::now() - TIMEOUT;
+    assert!(worker.exchange(true, true, None).is_none());
+    assert!(worker.exchange(false, true, Some(vec![card()])).is_none());
+    worker.lock();
+    assert!(worker.exchange(true, true, None).is_none());
+}

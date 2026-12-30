@@ -157,7 +157,7 @@ export function drop(uid) {
     index = s.tabs.findIndex((t) => t.uid === uid);
   if (index < 0 || s.tabs[index].empty) return false;
   const [t] = s.tabs.splice(index, 1);
-  if (!t.priv) {
+  if (!t.priv && !t.stack.some(transientPage)) {
     state.closed.unshift({ t, space: state.space, index });
     state.closed.length = Math.min(20, state.closed.length);
   }
@@ -218,6 +218,24 @@ export function parseEntry(text) {
 }
 
 // Normalize typed addresses with the browser's URL parser before Rust validates them.
+// One-use sign-in links and translation payloads must not become suggestions,
+// resumable tabs, or page content offered to the assistant.
+export function transientPage(p) {
+  if (!p || internal(p) || !p.url) return false;
+  try {
+    const u = new URL(p.url);
+    const host = u.hostname.replace(/\.+$/, '');
+    if (
+      ['auth.openai.com', 'translate.google.com'].includes(host) ||
+      /\/(?:oauth2?|auth)\/(?:callback|authorize)(?:\/|$)/i.test(u.pathname)
+    )
+      return true;
+    if (u.searchParams.has('code') && u.searchParams.has('state')) return true;
+    return /(?:[?#&])(?:access_token|id_token|refresh_token|code_verifier|client_secret)=/i.test(u.href);
+  } catch {
+    return true;
+  }
+}
 export function realPage(raw, title = '', allowOnion = false) {
   try {
     if (typeof raw !== 'string' || raw.length > 16384 || /[\u0000-\u001f\u007f]/.test(raw)) return null;

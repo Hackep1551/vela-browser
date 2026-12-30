@@ -53,6 +53,7 @@ export function frame() {
        <button type="button" data-ai="send" aria-label="Отправить" title="Отправить · Enter" disabled>${icon('ArrowUp', 18)}</button>
       </div>
     </div>
+    <button data-ai="planUsage" id="ai-usage" hidden>Тариф ChatGPT · Управление лимитами</button>
     <button data-ai="settings" id="ai-model-chip" title="Изменить подключение"></button>
   </div>
  </section>`;

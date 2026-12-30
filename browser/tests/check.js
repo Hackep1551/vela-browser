@@ -252,6 +252,24 @@ async function check(
     await pause(100);
     await checked('probe');
     send('form and scroll survived');
+    click('menu');
+    click('split');
+    click('pairTab:' + second);
+    await wait(() => !$('#drawer[open]') && !$('#pair').hidden, 'split panes');
+    await checked('pair-active', 3300);
+    click('swapPanes');
+    await checked('pair-active', 1800);
+    click('expandPane:' + first);
+    await wait(() => $('#pair').hidden, 'normal window');
+    await checked('probe');
+    click('menu');
+    click('history');
+    click('peekHistory:0');
+    await wait(() => !$('#peek').hidden && !$('#drawer[open]'), 'peek');
+    await checked('peek-active', 3300);
+    click('peekClose');
+    await checked('probe', 1200);
+    send('split, swap, preview and return to preserved page ok');
     const start = performance.now();
     for (let i = 0; i < 32; i++) {
       const even = i % 2 === 0;

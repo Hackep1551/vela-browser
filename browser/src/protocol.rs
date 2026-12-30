@@ -106,8 +106,17 @@ impl Area {
     }
 }
 
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Pane {
+    pub id: Id,
+    pub area: Area,
+}
+
 #[derive(Deserialize, Clone, PartialEq, Default, Debug)]
 pub struct Layout {
+    #[serde(default)]
+    pub beside: Option<Pane>,
     #[serde(default)]
     pub covered: bool,
     #[serde(default)]
@@ -121,6 +130,21 @@ pub struct Layout {
 
 impl Layout {
     pub fn valid(&self) -> bool {
+        if let Some(pane) = self.beside {
+            let a = self.area;
+            let b = pane.area;
+            if self.private
+                || self.id.is_none_or(|id| id == 0 || id == pane.id)
+                || pane.id == 0
+                || pane.id > 9_007_199_254_740_991
+                || !a.valid()
+                || !b.valid()
+                || b.y < 42
+                || !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+            {
+                return false;
+            }
+        }
         self.id.is_none()
             || (self.area.valid()
                 && self.area.y >= 42
@@ -129,10 +153,42 @@ impl Layout {
     }
 }
 
+#[derive(Deserialize, Serialize, Debug, PartialEq, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum PageAction {
+    Idle,
+    Selection,
+    Transcript,
+    Excerpt,
+    Media,
+    Play,
+    Pause,
+}
+
+impl PageAction {
+    pub fn script(self) -> String {
+        format!(
+            "({})({})",
+            include_str!("../ui/page-tool.js"),
+            serde_json::json!(self)
+        )
+    }
+    pub fn permits(self, selected: bool, beside: bool) -> bool {
+        match self {
+            Self::Idle => !selected && !beside,
+            Self::Selection | Self::Transcript => selected,
+            Self::Excerpt => selected || beside,
+            Self::Media | Self::Play | Self::Pause => true,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(tag = "cmd", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {
     Ready {},
+    #[cfg(windows)]
+    PreparePage {},
     Flushed {},
     #[cfg(not(target_os = "android"))]
     Window {
@@ -151,6 +207,23 @@ pub enum Command {
         private: bool,
         #[serde(default)]
         route: Option<u64>,
+    },
+    #[cfg(target_os = "android")]
+    ScanPair {
+        gallery: bool,
+    },
+    Devices {
+        request: Box<crate::devices::Request>,
+    },
+    Shield {
+        enabled: bool,
+        exceptions: Vec<String>,
+    },
+    PageTool {
+        id: Id,
+        action: PageAction,
+        #[serde(default)]
+        call: u32,
     },
     Close {
         id: Id,
@@ -337,6 +410,38 @@ mod tests {
             assert!(parse(s).is_none(), "{s}");
         }
     }
+    #[test]
+    fn second_view_never_overlaps_or_mixes_modes() {
+        let mut layout = Layout {
+            id: Some(1),
+            area: Area {
+                x: 0,
+                y: 94,
+                w: 501,
+                h: 480,
+            },
+            beside: Some(Pane {
+                id: 2,
+                area: Area {
+                    x: 510,
+                    y: 94,
+                    w: 520,
+                    h: 480,
+                },
+            }),
+            ..Layout::default()
+        };
+        assert!(layout.valid());
+        layout.private = true;
+        assert!(!layout.valid());
+        layout.private = false;
+        layout.beside.as_mut().unwrap().area.x = 500;
+        assert!(!layout.valid());
+        layout.beside.as_mut().unwrap().area.x = 510;
+        layout.beside.as_mut().unwrap().id = 1;
+        assert!(!layout.valid());
+    }
+
     #[test]
     fn layout_never_covers_controls() {
         let area = Area {

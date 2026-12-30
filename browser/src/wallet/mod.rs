@@ -38,7 +38,7 @@ pub enum Kind {
     Login,
 }
 
-#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
+#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Secret {
     Card {
@@ -504,6 +504,60 @@ impl Worker {
                 .read(bookmarks, history),
         }
     }
+    // Background exchange never unlocks the wallet or extends its idle timeout.
+    fn exchange(
+        &mut self,
+        logins: bool,
+        cards: bool,
+        incoming: Option<Vec<Secret>>,
+    ) -> Option<Shared> {
+        if self.touched.elapsed() >= TIMEOUT {
+            return None;
+        }
+        let db = self.open.as_mut()?;
+        let allowed = |s: &Secret| {
+            if s.kind() == Kind::Login {
+                logins
+            } else {
+                cards
+            }
+        };
+        let Some(incoming) = incoming else {
+            return Some(Shared {
+                items: db
+                    .records
+                    .iter()
+                    .filter(|r| allowed(&r.secret))
+                    .map(|r| r.secret.clone())
+                    .collect(),
+                ..Default::default()
+            });
+        };
+        if incoming.len() > 128 || !incoming.iter().all(allowed) {
+            return None;
+        }
+        let mut next = db.records.clone();
+        let mut changes = Shared::default();
+        for item in incoming {
+            let record = Record::new(item).ok()?;
+            if !record.valid() {
+                return None;
+            }
+            if let Some(known) = next.iter().find(|r| r.secret.same_entry(&record.secret)) {
+                changes.conflicts += usize::from(known.secret != record.secret);
+            } else {
+                if next.len() >= MAX_ITEMS {
+                    return None;
+                }
+                next.push(record);
+                changes.added += 1;
+            }
+        }
+        if changes.added > 0 {
+            db.write(next).ok()?;
+        }
+        Some(changes)
+    }
     fn work(&mut self, task: Task) -> Event {
         match task {
             Task::Shell { call, request } => Event::Reply {
@@ -554,8 +608,24 @@ impl Worker {
     }
 }
 
+#[derive(Default)]
+pub struct Shared {
+    pub items: Vec<Secret>,
+    pub added: usize,
+    pub conflicts: usize,
+}
+enum Job {
+    Local(Task),
+    Peer {
+        logins: bool,
+        cards: bool,
+        incoming: Option<Vec<Secret>>,
+        reply: tokio::sync::oneshot::Sender<Option<Shared>>,
+    },
+}
+#[derive(Clone)]
 pub struct Wallet {
-    queue: mpsc::SyncSender<Task>,
+    queue: mpsc::SyncSender<Job>,
 }
 impl Wallet {
     pub fn new(root: &Path, sandbox: bool, tx: Tx) -> Self {
@@ -576,7 +646,17 @@ impl Wallet {
                         continue;
                     }
                     match inbox.recv_timeout(timeout) {
-                        Ok(task) => send(&tx, Message::Wallet(worker.work(task))),
+                        Ok(Job::Local(task)) => send(&tx, Message::Wallet(worker.work(task))),
+                        Ok(Job::Peer {
+                            logins,
+                            cards,
+                            incoming,
+                            reply,
+                        }) => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(worker.exchange(logins, cards, incoming));
+                            }
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if worker.open.is_some() {
@@ -590,6 +670,23 @@ impl Wallet {
         Self { queue }
     }
     pub fn enqueue(&self, task: Task) -> bool {
-        self.queue.try_send(task).is_ok()
+        self.queue.try_send(Job::Local(task)).is_ok()
+    }
+    pub async fn peer(
+        &self,
+        logins: bool,
+        cards: bool,
+        incoming: Option<Vec<Secret>>,
+    ) -> Option<Shared> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.queue
+            .try_send(Job::Peer {
+                logins,
+                cards,
+                incoming,
+                reply,
+            })
+            .ok()?;
+        rx.await.ok()?
     }
 }

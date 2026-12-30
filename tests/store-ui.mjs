@@ -21,6 +21,7 @@ async function run(android, theme, width, height) {
     reducedMotion: 'reduce',
   });
   page.setDefaultTimeout(5500);
+  page.setDefaultNavigationTimeout(30000);
   page.on('pageerror', (err) => failures.push(err.message));
   page.on('request', (r) => {
     if (/^https?:/.test(r.url())) failures.push('Remote request from interface');

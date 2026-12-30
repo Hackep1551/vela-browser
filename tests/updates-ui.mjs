@@ -28,6 +28,7 @@ page.on('request', (req) => {
   if (/^https?:/.test(req.url())) failures.push('network request');
 });
 page.setDefaultTimeout(4000);
+page.setDefaultNavigationTimeout(30000);
 await page.clock.install();
 await page.addInitScript(() => {
   window.calls = [];

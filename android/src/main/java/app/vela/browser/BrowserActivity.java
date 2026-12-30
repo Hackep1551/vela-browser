@@ -69,15 +69,17 @@ public class BrowserActivity extends ComponentActivity {
     private final ActivityResultLauncher<String[]> chooseDocument =
             registerForActivityResult(new ActivityResultContracts.OpenDocument(), this::selectedFile);
     private final AppUpdate appUpdate = new AppUpdate(this, this::canUpdate, this::updateStatus);
+    private PairReader pairReader;
     private ExtensionPanel extensionPanel;
     private ExtensionStorage extensionStorage;
-    private volatile boolean filtering;
+    private volatile boolean filtering, shield;
     private JSONArray extensionScripts = new JSONArray();
     private final Map<Long, Tab> tabs = new HashMap<>();
     private NativeBridge bridge;
     private WebView shell;
     private FrameLayout screen, root;
-    private GuestLayer layer;
+    private GuestLayer layer, companionLayer;
+    private Tab companion;
     private Tab shown;
     private View media;
     private WebChromeClient.CustomViewCallback endMedia;
@@ -94,6 +96,11 @@ public class BrowserActivity extends ComponentActivity {
         if (protectedWindow && saved != null) {
             finish();
             return;
+        }
+        if (!protectedWindow) {
+            pairReader = new PairReader(this, code -> {
+                if (!pagePrivate && !finishing) ui("deviceScan", "code", code);
+            });
         }
         testing = BuildConfig.DEBUG && getIntent().getBooleanExtra("velaTest", false);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
@@ -175,6 +182,9 @@ public class BrowserActivity extends ComponentActivity {
         layer = new GuestLayer(this);
         layer.setVisibility(View.INVISIBLE);
         root.addView(layer, match());
+        companionLayer = new GuestLayer(this);
+        companionLayer.setVisibility(View.INVISIBLE);
+        root.addView(companionLayer, match());
         shell.loadUrl(ORIGIN + "/");
     }
 
@@ -455,6 +465,52 @@ public class BrowserActivity extends ComponentActivity {
                     // Never clear the override. A subsequent session replaces it.
                 }
                 break;
+            case "openChatGpt":
+                if (paused || protectedWindow || pagePrivate) return;
+                Uri login = Uri.parse(command.getString("url"));
+                if (!"https".equals(login.getScheme()) || !"auth.openai.com".equals(login.getAuthority())
+                        || !"/api/accounts/authorize".equals(login.getPath())) return;
+                try {
+                    Intent external = new Intent(Intent.ACTION_VIEW, login);
+                    external.addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY);
+                    Intent picker = Intent.createChooser(external, "Войти в ChatGPT через браузер");
+                    picker.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                            new android.content.ComponentName[]{getComponentName()});
+                    startActivity(picker);
+                } catch (ActivityNotFoundException ex) {
+                    ui("aiConfigError", "message", "Установите системный браузер для входа.");
+                }
+                break;
+            case "shield":
+                shield = command.optBoolean("enabled");
+                break;
+            case "scanPair":
+                if (!paused && !pagePrivate && !protectedWindow && pairReader != null)
+                    pairReader.scan(command.optBoolean("gallery"));
+                break;
+            case "pageTool":
+                if (tab == null || protectedWindow || pagePrivate || paused || tab.secret || tab.loading || tab.failed)
+                    return;
+                final Tab toolPage = tab;
+                long document = toolPage.document;
+                String operation = command.getString("action");
+                int call = command.optInt("call");
+                toolPage.web.evaluateJavascript(command.getString("script"), raw -> {
+                    if (finishing || raw == null || raw.length()>48000 || pagePrivate || paused ||
+                        tabs.get(id)!=toolPage || document!=toolPage.document || toolPage.loading || toolPage.failed)
+                        return;
+                    boolean selected = shown==toolPage, other = companion==toolPage;
+                    if (operation.equals("idle") && (selected || other)) return;
+                    if (operation.equals("excerpt") && !selected && !other) return;
+                    if ((operation.equals("selection") || operation.equals("transcript")) && !selected) return;
+                    try {
+                        JSONObject value = new JSONObject(raw);
+                        String text = value.optString("text","");
+                        ui("pageTool","id",id,"action",operation,"call",call,"ok",value.optBoolean("ok"),
+                            "playing",value.optBoolean("playing"),"text",text.length()<=5500?text:"");
+                    } catch (JSONException ignored) {}
+                });
+                break;
             case "open":
                 String url = command.getString("url");
                 boolean secret = command.getBoolean("private");
@@ -591,6 +647,21 @@ public class BrowserActivity extends ComponentActivity {
             else
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
+        JSONObject side = layout.optJSONObject("beside");
+        Tab second = pagePrivate || next == null || side == null ? null : tabs.get(side.optLong("id"));
+        if (second == next || (second != null && second.secret)) second = null;
+        if (companion != null && next==companion && second==shown) {
+            GuestLayer previous = layer;
+            layer = companionLayer;
+            companionLayer = previous;
+            shown=next;
+            companion=second;
+        }
+        boolean changed = second != companion;
+        if (changed && companion != null) {
+            companion.web.onPause();
+            companionLayer.removeAllViews();
+        }
         if (next != shown) {
             if (media != null)
                 closeMedia();
@@ -604,6 +675,14 @@ public class BrowserActivity extends ComponentActivity {
                     shown.web.onResume();
             }
         }
+        companion = second;
+        if (second != null) {
+            if (changed) {
+                companionLayer.addView(second.web, match());
+                if (!paused) second.web.onResume();
+            }
+            companionLayer.place(layout, side.optJSONObject("area"),getResources().getDisplayMetrics().density);
+        } else companionLayer.setVisibility(View.INVISIBLE);
         if (next == null)
             layer.setVisibility(View.INVISIBLE);
         else
@@ -635,6 +714,11 @@ public class BrowserActivity extends ComponentActivity {
             layer.removeAllViews();
             layer.setVisibility(View.INVISIBLE);
             shown = null;
+        }
+        if (tab == companion) {
+            companionLayer.removeAllViews();
+            companionLayer.setVisibility(View.INVISIBLE);
+            companion = null;
         }
         if (tab.web == pickerOwner)
             finishPick(null);
@@ -722,6 +806,11 @@ public class BrowserActivity extends ComponentActivity {
             web.setWebChromeClient(new Chrome(this));
             web.setDownloadListener(
                     (url, agent, disposition, mime, length) -> confirmDownload(this, url, disposition, mime));
+            web.setOnTouchListener((v,event) -> {
+                if (event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN && this==companion)
+                    ui("focus","id",id);
+                return false;
+            });
             web.setOnLongClickListener(v -> {
                 WebView.HitTestResult hit = web.getHitTestResult();
                 if (hit == null || hit.getExtra() == null
@@ -733,12 +822,15 @@ public class BrowserActivity extends ComponentActivity {
                     return false;
                 new AlertDialog.Builder(BrowserActivity.this)
                         .setTitle(Uri.parse(url).getHost())
-                        .setItems(new String[] {"Открыть в новой вкладке", "Скопировать ссылку"},
+                        .setItems(secret ? new String[] {"Открыть в новой вкладке", "Скопировать ссылку"}
+                                : new String[] {"Открыть в новой вкладке", "Скопировать ссылку", "Быстрый просмотр"},
                                 (d, i) -> {
                                     if (shown != this)
                                         return;
                                     if (i == 0)
                                         ui("popup", "id", id, "url", url);
+                                    else if (i == 2 && !secret)
+                                        ui("peek", "id", id, "url", url);
                                     else
                                         getSystemService(android.content.ClipboardManager.class)
                                                 .setPrimaryClip(
@@ -862,12 +954,13 @@ public class BrowserActivity extends ComponentActivity {
                 return null;
             if ((protectedWindow || request.isForMainFrame()) && !allowed(uri.toString()))
                 return blocked();
-            if (!tab.secret && filtering
+            if (!tab.secret && (filtering || shield)
                     && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
                 String ref = request.getRequestHeaders().get("Referer");
                 String origin = Uri.parse(ref != null ? ref : tab.location).getHost();
+                String topHost = shield ? Uri.parse(tab.location).getHost() : null;
                 if (bridge.blocked(uri.toString(), origin == null ? "" : origin,
-                            ExtensionScripts.kind(request), request.getMethod()))
+                            ExtensionScripts.kind(request), request.getMethod(), topHost == null ? "" : topHost))
                     return blocked();
             }
             return null;
@@ -1126,6 +1219,7 @@ public class BrowserActivity extends ComponentActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (companion != null) companion.web.onPause();
         if (shown != null)
             shown.web.onPause();
         if (shell != null)
@@ -1143,6 +1237,7 @@ public class BrowserActivity extends ComponentActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (companion != null) companion.web.onResume();
         boolean restore = paused;
         paused = false;
         if (shell != null)

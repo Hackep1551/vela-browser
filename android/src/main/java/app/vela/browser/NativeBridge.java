@@ -35,7 +35,7 @@ final class NativeBridge {
     native boolean start(String root, String cache, String address, boolean testing, boolean protectedWindow);
     native void close();
     native boolean allowed(String url, boolean protectedWindow, boolean tor);
-    native boolean blocked(String url, String initiatorHost, String resource, String method);
+    native boolean blocked(String url, String initiatorHost, String resource, String method, String site);
     native String watch(boolean testing);
     native String exchange(int kind, String data, long ticket, String url, long tab, long document);
 
@@ -58,7 +58,7 @@ final class NativeBridge {
     }
 
     private String alias(String name) {
-        if (!"assistant".equals(name) && !"wallet".equals(name))
+        if (!"assistant".equals(name) && !"wallet".equals(name) && !"devices".equals(name) && !"chatgpt".equals(name))
             throw new IllegalArgumentException();
         return "vela." + name + ".v1";
     }

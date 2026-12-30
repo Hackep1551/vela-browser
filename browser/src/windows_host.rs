@@ -106,6 +106,9 @@ pub fn shortcuts(view: &WebView, key: u64, tx: &Tx) -> Result<()> {
                 }
                 let mut vk = 0;
                 args.VirtualKey(&mut vk)?;
+                if vk == 0x1b && key != 0 {
+                    send(&sender, Message::Page(key, Signal::Key("escape")));
+                }
                 if let Some(command) =
                     shortcut(vk, pressed(VK_CONTROL), pressed(VK_MENU), pressed(VK_SHIFT))
                 {
@@ -232,7 +235,10 @@ pub fn attach(
                     if initiated.as_bool() {
                         let mut uri = PWSTR::null();
                         args.Uri(&mut uri)?;
-                        if let Some(url) = crate::privacy::address(&take_pwstr(uri), tor) {
+                        let raw = take_pwstr(uri);
+                        if !private && let Some(url) = crate::engine::peek_url(&raw) {
+                            send(&sender, Message::Page(key, Signal::Preview(url)));
+                        } else if let Some(url) = crate::privacy::address(&raw, tor) {
                             send(
                                 &sender,
                                 Message::Page(
@@ -300,6 +306,18 @@ pub fn attach(
         }
     }
     Ok(())
+}
+
+pub fn inactive(view: &WebView, idle: bool) {
+    unsafe {
+        if let Ok(engine) = view.webview().cast::<ICoreWebView2_19>() {
+            let _ = engine.SetMemoryUsageTargetLevel(if idle {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            });
+        }
+    }
 }
 
 pub fn passwords(view: &WebView, enabled: bool) -> Result<()> {

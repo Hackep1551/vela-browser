@@ -153,12 +153,12 @@ async function assistantCheck({
     seenParts >= 1 && seenParts <= 3 && !$('#ai-log img') && $('#ai-log strong')?.textContent === 'Проверка',
     'stream and escaped reply'
   );
-  question('TEST_NO_TOOLS');
+  question('TEST_BAD_TOOL');
   await response('доступные инструменты');
   question('TEST_SLOW');
   tap('send');
   assert(finished(), 'stop chat');
-  send('AI local SSE, escaped text, tools default and manual opt-out, cancellation ok');
+  send('AI local SSE, escaped text, tools always available and unknown command rejected, cancellation ok');
   tap('new');
   await checked('sensitive');
   tap('attach');

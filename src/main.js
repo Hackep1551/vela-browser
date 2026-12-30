@@ -23,6 +23,7 @@ import {
   onionPage,
   searchTerm,
   internal,
+  transientPage,
   openSet,
   groups,
 } from './model.js';
@@ -57,11 +58,11 @@ let desktop,
 const narrow = matchMedia('(max-width: 760px)');
 for (const [id, url] of Object.entries(LIB.assets)) body.style.setProperty('--' + id, 'url("' + url + '")');
 const topPanel = () => stack[stack.length - 1];
-function toast(msg, undo) {
+function toast(msg, undo, action = 'Вернуть', ms = 2900) {
   clearTimeout(snackTimer);
-  snack.innerHTML = esc(msg) + (undo ? `<button data-do="${undo}">Вернуть</button>` : '');
+  snack.innerHTML = esc(msg) + (undo ? `<button data-do="${undo}">${esc(action)}</button>` : '');
   snack.classList.add('show');
-  snackTimer = setTimeout(() => snack.classList.remove('show'), 2900);
+  snackTimer = setTimeout(() => snack.classList.remove('show'), ms);
 }
 function sync() {
   body.dataset.theme = s.theme;
@@ -321,6 +322,12 @@ function submit(field = search.field() || $('#query') || $('#urlbar')) {
     dismissSuggest();
     return;
   }
+  if (desktop.recall.ask(field.value)) {
+    field.blur();
+    field.value = '';
+    dismissSuggest();
+    return;
+  }
   if (onionAddress(field.value.trim())) {
     field.blur();
     dismissSuggest();
@@ -389,7 +396,7 @@ function closeTab(uid) {
   desktop.close(space().tabs.find((t) => t.uid === uid));
   const on = active().uid === uid,
     undo = drop(uid);
-  if (topPanel() === 'tabs' && drawer.open) refreshPanel();
+  if (['tabs', 'smart'].includes(topPanel()) && drawer.open) refreshPanel();
   else dismissAll();
   render(on ? 'tabs' : 'chrome');
   if (undo) toast('Вкладка закрыта', 'restore');
@@ -410,6 +417,8 @@ function bookmark() {
     showPanel('bookmarks');
     return;
   }
+  if (transientPage(current()) && !isBookmarked())
+    return toast('Временную страницу нельзя добавить в закладки');
   if (isBookmarked()) {
     s.bookmarks = s.bookmarks.filter((p) => p.url !== current().url);
     toast('Закладка удалена');
@@ -431,6 +440,7 @@ function action(raw) {
     i = Number(key);
   if (desktop.command(cmd, i, raw)) return;
   if (panels.includes(cmd)) {
+    if (cmd === 'resume') s.recall = '';
     showPanel(cmd);
     return;
   }
@@ -590,6 +600,8 @@ function action(raw) {
       break;
     case 'wipeNow':
       s.history = [];
+      s.recall = '';
+      for (const sp of s.spaces) for (const t of sp.tabs) delete t.lastVisit;
       s.queries = [];
       s.closed = [];
       hideModal();
@@ -682,6 +694,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     return doIt(() => {
       if (dialog.open || drawer.open || s.mobile || search.open()) dismiss();
+      else if (desktop.panes.isPreview()) desktop.panes.clearPeek();
       else if (edit) e.target.blur();
     });
   }
@@ -752,14 +765,15 @@ shell.addEventListener('pointerdown', (e) => {
     closeTab(+el.dataset.id);
     return;
   }
-  if (e.button !== 0 || e.target.closest('.tabclose')) return;
+  if (e.button !== 0 || e.target.closest('.tabclose') || shell.querySelector('.tab.gathered')) return;
   dragging = { el, x: e.clientX, y: e.clientY, h: s.layout === 'top', start: false, pid: e.pointerId };
 });
 shell.addEventListener('pointermove', (e) => {
   const d = dragging;
   if (!d || d.pid !== e.pointerId) return;
   const delta = d.h ? e.clientX - d.x : e.clientY - d.y;
-  if (!d.start && Math.abs(delta) < 6) return;
+  if (!d.start && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+  desktop.panes.dragging(e, +d.el.dataset.id);
   if (!d.start) {
     shell.setPointerCapture(e.pointerId);
     d.start = true;
@@ -784,7 +798,8 @@ function dragFinish(e) {
   if (!d?.start) return;
   suppress = true;
   setTimeout(() => (suppress = false), 0);
-  if (e.type === 'pointerup' && d.target !== d.idx) {
+  const paired = desktop.panes.dragging(e, +d.el.dataset.id, true);
+  if (!paired && e.type === 'pointerup' && d.target !== d.idx) {
     const list = space().tabs;
     list.splice(d.target, 0, list.splice(d.idx, 1)[0]);
   }
@@ -794,6 +809,10 @@ shell.addEventListener(
   'click',
   (e) => {
     if (suppress) e.stopPropagation();
+    else if (e.altKey && e.target.closest('.tabselect')) {
+      e.stopPropagation();
+      action('pairTab:' + e.target.closest('.tab').dataset.id);
+    }
   },
   true
 );

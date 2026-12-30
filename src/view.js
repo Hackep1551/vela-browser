@@ -1,3 +1,4 @@
+import { heads } from './smart.js';
 import { settingsPage, filterSettings, syncSection } from './settings.js';
 import { protectedPage } from './privacy.js';
 import { pinnedActions } from './extensions.js';
@@ -18,6 +19,7 @@ import {
 export function tabImage(t, p) {
   if (t.route && !t.loading) return icon('ShieldCheck', 17);
   if (!internal(p)) {
+    if (t.asleep) return icon('Moon', 16);
     if (t.loading) return '<span class="load-ring" aria-hidden="true"></span>';
     if (t.error) return icon('TriangleAlert', 16);
     if (t.icon && !t.priv)
@@ -27,15 +29,16 @@ export function tabImage(t, p) {
 }
 function tabList() {
   const selected = active();
-  return `<div class="tablist" aria-label="Открытые вкладки">${visibleTabs()
-    .map((t) => {
+  return `<div class="tablist" aria-label="Открытые вкладки">${heads()
+    .map(({ item: t, count, host }) => {
       const p = current(t),
         on = selected === t;
       const title =
         (t.route ? (s.route?.tor ? 'Tor · ' : 'Прокси · ') : t.priv ? 'Приватно · ' : '') + p.title;
-      return `<div class="tab ${on ? 'selected' : ''} ${t.priv ? 'secret' : ''}" data-id="${t.uid}">
+      return `<div class="tab ${count > 1 ? 'gathered' : ''} ${on ? 'selected' : ''} ${t.priv ? 'secret' : ''}" data-id="${t.uid}">
     <button class="tabselect" data-do="tab:${t.uid}" aria-pressed="${on}" aria-label="${esc(title)}" title="${esc(title)}">
     ${tabImage(t, p)}<span dir="auto">${esc(title)}</span></button>
+    ${count > 1 ? '<button class="group-count" title="Показать группу ' + esc(host) + '" data-do="openGroup:' + t.uid + '">' + count + '</button>' : ''}
     ${btn('close:' + t.uid, 'X', 'Закрыть вкладку «' + title + '»', 'tabclose', 14)}
   </div>`;
     })
@@ -73,6 +76,14 @@ function top() {
 }
 // Navigation callbacks can arrive while the user is entering another address.
 // Keep the address field and keyboard focus alive across progress/title events.
+export function syncBookmark() {
+  const star = $('.toolbar [data-do="bookmark"]');
+  if (!star || internal(current())) return;
+  const on = isBookmarked();
+  star.classList.toggle('lit', on);
+  star.title = on ? 'Убрать из закладок' : 'Добавить в закладки';
+  star.setAttribute('aria-label', star.title);
+}
 export function syncNativeTools() {
   const t = active(),
     p = current(t),
@@ -87,13 +98,7 @@ export function syncNativeTools() {
     if (!editing) input.value = p.url;
     const info = $('.urlinfo', bar);
     if (!t.priv) info.innerHTML = icon(p.url.startsWith('http:') ? 'TriangleAlert' : 'Info', 15);
-    const star = $('[data-do="bookmark"]', bar);
-    if (star) {
-      const on = isBookmarked();
-      star.classList.toggle('lit', on);
-      star.title = on ? 'Убрать из закладок' : 'Добавить в закладки';
-      star.setAttribute('aria-label', star.title);
-    }
+    syncBookmark();
   }
   const forward = $('[data-do="forward"]', bar);
   forward.disabled = !t.forward;

@@ -1,4 +1,10 @@
 // Used only by the native binary. No remote document shares this webview.
+import { rememberVisit, createRecall } from './recall.js';
+import { createPageTools } from './page-tools.js';
+import { createShield } from './shield.js';
+import { createDevices } from './devices.js';
+import { createSmart } from './smart.js';
+import { createPanes } from './panes.js';
 import { createExtensions } from './extensions.js';
 import { createUpdates } from './updates.js';
 import { createAssistant } from './assistant.js';
@@ -16,6 +22,7 @@ import {
   space,
   groups,
   realPage,
+  transientPage,
   internal,
   rememberQuery,
   searchTerm,
@@ -24,7 +31,7 @@ import {
   tab,
   newTab,
 } from './model.js';
-import { renderPage, tabImage, syncNativeTools } from './view.js';
+import { renderPage, tabImage, syncNativeTools, syncBookmark } from './view.js';
 
 const send = (cmd, props = {}) => window.ipc.postMessage(JSON.stringify({ cmd, ...props }));
 const all = () => s.spaces.flatMap((sp) => sp.tabs);
@@ -36,6 +43,9 @@ function safeItem(source) {
   const p = realPage(source?.url, source?.title);
   if (!p) return null;
   if (typeof source.name === 'string') p.name = source.name.slice(0, 32);
+  if (Number.isSafeInteger(source.visited) && source.visited > 0 && source.visited <= Date.now() + 86400000)
+    p.visited = source.visited;
+  if (typeof source.trail === 'string' && /^[a-z0-9-]{1,42}$/.test(source.trail)) p.trail = source.trail;
   if (typeof source.time === 'string') p.time = source.time.slice(0, 14);
   return p;
 }
@@ -51,7 +61,9 @@ function readProfile() {
   // v0.3 wrote false even before a choice. v0.4 asks for consent at each new login.
   s.settings.savePasswords = data.passwordChoice !== 1 || data.savePasswords !== false;
   s.settings.saveCards = data.saveCards !== false;
-  s.history = list(data.history, limits.history).map(safeItem).filter(Boolean);
+  s.history = list(data.history, limits.history)
+    .map(safeItem)
+    .filter((p) => p && !transientPage(p));
   if (Array.isArray(data.queries)) for (const query of list(data.queries, 100)) rememberQuery(query, true);
   else for (const entry of s.history) rememberQuery(searchTerm(entry.url), true);
   s.bookmarks = list(data.bookmarks, limits.bookmarks).map(safeItem).filter(Boolean);
@@ -75,7 +87,7 @@ function readProfile() {
     if (!s.settings.restoreSession) continue;
     const restored = list(sp.tabs, budget + 1)
       .map((item) => (item === null ? page('home') : safeItem(item)))
-      .filter(Boolean);
+      .filter((p) => p && !transientPage(p));
     if (!restored.length) continue;
     budget -= restored.length - 1;
     const tabs = restored.map((p) => tab(p));
@@ -90,7 +102,9 @@ function saveProfile() {
   const { restoreSession, savePasswords, saveCards } = s.settings;
   const spaces = s.spaces.map((sp) => {
     if (!restoreSession) return { name: sp.name };
-    const tabs = visibleTabs(sp).filter((t) => !t.priv && current(t).id !== 'settings');
+    const tabs = visibleTabs(sp).filter(
+      (t) => !t.priv && current(t).id !== 'settings' && !transientPage(current(t))
+    );
     return {
       name: sp.name,
       index: Math.max(
@@ -145,6 +159,7 @@ export function createBrowser(api) {
     dirty = false;
     try {
       saveProfile();
+      devices.changed();
     } catch {
       if (!storageWarned) {
         storageWarned = true;
@@ -213,6 +228,7 @@ export function createBrowser(api) {
       return;
     }
     if (s.protectedWindow && !t.route) return;
+    t.asleep = false;
     t.live = true;
     t.error = null;
     t.loading = true;
@@ -246,6 +262,7 @@ export function createBrowser(api) {
     wallet.sync();
     extensions.sync();
     phone?.sync();
+    smart.sync();
     const shown = live && !preview && !s.mobile && !t.error && !ai.covers();
     const layout = shown
       ? {
@@ -261,6 +278,7 @@ export function createBrowser(api) {
     }
     layout.private = t.priv;
     layout.covered = wallet.covers() || drawer.open || modal.open;
+    panes.show(layout);
     const fingerprint = JSON.stringify(layout);
     if (fingerprint !== lastLayout) {
       lastLayout = fingerprint;
@@ -288,11 +306,58 @@ export function createBrowser(api) {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) persist();
   });
+  // Windows creates a separate WebView2 environment for sites. Give it a
+  // head start on first input, without sending the text or preloading a URL.
+  function prepareOnIntent() {
+    // Listen only until the first deliberate navigation gesture on a blank tab.
+    const prewarm = new AbortController();
+    const options = { signal: prewarm.signal, capture: true };
+    const field = (el) => el?.id === 'query' || el?.id === 'urlbar';
+    const prepare = () => {
+      if (privateMode() || webActive() || s.protectedWindow || prewarm.signal.aborted) return;
+      prewarm.abort();
+      send('preparePage');
+    };
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (e.button === 0 && field(e.target)) prepare();
+      },
+      options
+    );
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if ((e.ctrlKey || e.metaKey) && ['KeyL', 'KeyK'].includes(e.code) && !e.altKey) prepare();
+      },
+      options
+    );
+    document.addEventListener(
+      'beforeinput',
+      (e) => {
+        if (field(e.target) && e.inputType?.startsWith('insert')) prepare();
+      },
+      options
+    );
+    document.addEventListener(
+      'input',
+      (e) => {
+        if (field(e.target) && e.target.value) prepare();
+      },
+      options
+    );
+  }
   document.addEventListener('input', schedule);
   document.addEventListener('focusin', schedule);
-  document.addEventListener('click', () => {
+  document.addEventListener('click', (e) => {
     schedule();
-    save();
+    const action = e.target.closest('[data-do]')?.dataset.do || '';
+    if (
+      /^(?:bookmark|delsaved|delhistory|delfast|delgroup|delQuery|wipeNow|savegroup|addspace|restore|fast|forgetQuery)(?:$|:)/.test(
+        action
+      )
+    )
+      save();
   });
   document.addEventListener('submit', save);
   document.addEventListener('change', (e) => {
@@ -339,11 +404,18 @@ export function createBrowser(api) {
     t.back = !!msg.back;
     t.forward = !!msg.forward;
     if (!t.loading) t.pending = null;
+    if (t.temporary) {
+      schedule();
+      return;
+    }
+    if (msg.finished) smart.visit(t);
     if (!t.priv) {
-      if (msg.finished && !msg.error) {
+      if (transientPage(p)) {
+        t.lastVisit = null;
+        if (s.settings.restoreSession && old?.url !== p.url) save();
+      } else if (msg.finished && !msg.error) {
         const time = clock();
-        if (s.history[0]?.url === p.url) Object.assign(s.history[0], p, { time });
-        else s.history.unshift({ ...p, time });
+        rememberVisit(t, p, time);
         s.history.length = Math.min(limits.history, s.history.length);
         t.lastVisit = s.history[0];
         save();
@@ -363,6 +435,7 @@ export function createBrowser(api) {
     schedule();
   }
   function navigate(p) {
+    panes.clearPeek();
     const t = active();
     if (!p) {
       api.toast('Проверьте адрес. Нужен сайт HTTP или HTTPS.');
@@ -446,6 +519,18 @@ export function createBrowser(api) {
   }
   const routes = createRoutes({ api: { ...api, navigate }, send, canAdd, close });
   function command(name, i, raw) {
+    if (
+      panes.command(name, i) ||
+      smart.command(name, i) ||
+      pageTools.command(name, i) ||
+      devices.command(name, i) ||
+      shield.command(name, i)
+    )
+      return true;
+    if (name === 'resumeSet') {
+      recall.open(i);
+      return true;
+    }
     if (routes.command(name)) return true;
     if (
       s.protectedWindow &&
@@ -571,6 +656,11 @@ export function createBrowser(api) {
   }
   function hotkey(name, shell = false) {
     if (modal.open || wallet.covers()) return;
+    if (panes.isPreview()) {
+      panes.clearPeek();
+      if (['escape', 'close', 'back'].includes(name)) return;
+    }
+    if (name === 'escape') return;
     if (name === 'appearance' && drawer.open && drawer.dataset.page === 'appearance') {
       api.action('dismiss');
       return;
@@ -618,13 +708,20 @@ export function createBrowser(api) {
     navigate(p);
     return active().uid;
   }
+  const recall = createRecall({ api, canAdd, save });
+  const smart = createSmart({ api, save, send, all, close });
+  const panes = createPanes({ api, open, send, schedule, canAdd, save });
   const ai = createAssistant({
     send,
     schedule,
     toast: api.toast,
+    recall: recall.ask,
     back: () => navigation('back'),
     open: openTab,
   });
+  const shield = createShield({ api, send });
+  const devices = createDevices({ api, send, saveProfile, open: openTab, syncBookmark });
+  const pageTools = createPageTools({ api, send, open: openTab, ai });
   const updates = createUpdates({
     send,
     save: persist,
@@ -639,9 +736,13 @@ export function createBrowser(api) {
   const extensions = createExtensions({ api, send, open: openTab, schedule });
   const wallet = createWallet({ send, schedule, api, saveProfile });
   window.__vela = (msg) => {
-    if (extensions.handle(msg) || wallet.handle(msg) || ai.handle(msg)) return;
-    const t = lookup(msg.id);
+    if (devices.handle(msg) || extensions.handle(msg) || wallet.handle(msg) || ai.handle(msg)) return;
+    const t = panes.temporary(msg.id) || lookup(msg.id);
     switch (msg.kind) {
+      case 'pageTool':
+        if (msg.action === 'idle') smart.idle(msg, t);
+        else pageTools.handle(msg, t);
+        break;
       case 'closing':
         persist();
         send('flushed');
@@ -656,6 +757,7 @@ export function createBrowser(api) {
         sessionReady = true;
         s.version = msg.version;
         s.windows = msg.windows;
+        if (s.windows && !msg.protected) prepareOnIntent();
         s.frame = !!msg.frame;
         s.mac = !!msg.mac;
         s.maximized = !!msg.maximized;
@@ -678,6 +780,8 @@ export function createBrowser(api) {
         updates.init(msg);
         extensions.init(msg);
         wallet.init(msg);
+        shield.init();
+        devices.init();
         if (msg.url) {
           const p = realPage(msg.url);
           if (p) {
@@ -725,7 +829,11 @@ export function createBrowser(api) {
           queueTab(t);
         }
         break;
+      case 'peek':
+        if (!wallet.covers() && !drawer.open && !modal.open && t && !t.priv) panes.showPeek(msg.url, msg.id);
+        break;
       case 'focus':
+        if (!drawer.open && !modal.open && !wallet.covers()) panes.focus(msg.id);
         if (!t || active() !== t || document.hasFocus()) break;
         if (document.activeElement?.matches('#urlbar,#query')) document.activeElement.blur();
         if (!drawer.open && !modal.open && $('#suggestions')) api.dismissAll();
@@ -739,6 +847,7 @@ export function createBrowser(api) {
         const p = realPage(msg.url, '', !!t.route && s.route?.tor);
         if (!p) break;
         newTab(p, t.priv, t.route);
+        if (!t.priv) active().lastVisit = t.lastVisit;
         if (msg.background) {
           open(active(), p);
           space().active = t.uid;
@@ -790,7 +899,8 @@ export function createBrowser(api) {
   function saveGroup(name) {
     const pages = new Map();
     for (const t of space().tabs)
-      if (!t.priv && !internal(current(t))) pages.set(current(t).url, abbreviated(current(t)));
+      if (!t.priv && !internal(current(t)) && !transientPage(current(t)))
+        pages.set(current(t).url, abbreviated(current(t)));
     if (!pages.size) return 'Сначала откройте хотя бы один сайт в обычной вкладке.';
     if (pages.size > 80) return 'В один набор можно сохранить до 80 адресов.';
     if (groups.filter((g) => g.custom).length >= 60) return 'Сначала удалите один из сохранённых наборов.';
@@ -799,6 +909,7 @@ export function createBrowser(api) {
   }
   function close(t, keepRoute = false) {
     if (!t) return;
+    panes.remove(t.uid);
     if (t.live) send('close', { id: t.uid });
     if (!keepRoute) routes.finish(t);
     t.live = false;
@@ -845,6 +956,8 @@ export function createBrowser(api) {
   send('ready');
   return {
     command,
+    panes,
+    recall,
     navigate,
     routes,
     send,
@@ -854,7 +967,7 @@ export function createBrowser(api) {
     close,
     update: () => {
       schedule();
-      save();
+      if (s.settings.restoreSession) save();
     },
     schedule,
     canAdd,

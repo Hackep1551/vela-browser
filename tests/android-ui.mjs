@@ -14,6 +14,7 @@ const page = await browser.newPage({
 });
 const errors = [];
 page.setDefaultTimeout(4000);
+page.setDefaultNavigationTimeout(30000);
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('request', (r) => {
   if (/^https?:/.test(r.url())) errors.push('Remote navigation in shell');

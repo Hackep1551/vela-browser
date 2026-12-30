@@ -14,7 +14,7 @@ function velaGuide(options) {
   if (window.top !== window || location.href !== options.at || !/^https?:$/.test(location.protocol))
     return { error: 'changed' };
   const exclude =
-    'input,textarea,select,option,form,iframe,frame,object,embed,script,noscript,style,canvas,template,svg,[hidden],[inert],[aria-hidden="true"],[contenteditable],[autocomplete],[role="textbox"],[role="searchbox"],[role="combobox"],[role="password"],[data-private],[data-sensitive],[data-1p-ignore],[data-vela-assistant]';
+    'input,textarea,select,option,form,iframe,frame,object,embed,script,noscript,style,canvas,template,svg,[hidden],[inert],[aria-hidden="true"],[contenteditable],[autocomplete],[aria-disabled="true"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="password"],[data-private],[data-sensitive],[data-1p-ignore],[data-vela-assistant]';
   const visible = (node) => {
     if (!node || node.closest(exclude)) return false;
     const r = node.getBoundingClientRect();
@@ -61,11 +61,26 @@ function velaGuide(options) {
         /(?:password|passphrase|access.?token|api.?key|пароль|секрет|одноразовый код)\s*[:=]\s*\S+/gi,
         '[…]'
       )
+      .replace(
+        /\b(?:bearer|basic)\s+[A-Za-z0-9._~+\/=-]{5,}|(?:sk|ghp|github_pat|xox[baprs])[-_][a-z0-9_-]{5,}/gi,
+        '[…]'
+      )
+      .replace(/\b\d{4,8}\b(?=\s*(?:код|code|otp)\b)|\b(?:otp|pin|code|код)\s*[:=]?\s*\d{4,8}\b/gi, '[…]')
       .replace(/[a-z0-9_-]{28,}|(?:\d[ -]?){13,19}/gi, '[…]')
       .slice(0, limit);
   const highRisk =
     /(?:\b(?:buy|checkout|pay|delete|save|publish|order|confirm|submit|send|subscribe|login|register|logout|install|download|accept|agree|transfer|authorize|password|payment|sign.?in|sign.?up|sign.?out|log.?in|log.?out|remove|allow)\b|войти|вход|выйти|зайти|аккаунт|парол|профиль|регистрац|отправ|оплат|купить|оформить|удал|сохран|подтверд|принять|заказ|подпис|отменить|скачать|перевести|разреш|соглас|авториз|добавить в корзину|голосова|опубликов)/i;
   const selector = 'a[href],button,[role="button"],[role="tab"],summary';
+  const nameOf = (el) => {
+    // Do not use label text from form fields or hidden descendants.
+    const text = el.querySelector('form,[data-private],[data-sensitive],[data-1p-ignore]')
+      ? ''
+      : el.innerText;
+    const alt = el.querySelector('img[alt]')?.alt;
+    const values = [el.getAttribute('aria-label'), text, el.title, alt].filter(Boolean);
+    if (values.some((v) => highRisk.test(v))) return '';
+    return clean(values[0], 100);
+  };
   const describe = (el, index) => {
     if (
       !visible(el) ||
@@ -73,8 +88,10 @@ function velaGuide(options) {
       el.querySelector('input,select,textarea,[contenteditable]')
     )
       return null;
-    const label = clean(el.getAttribute('aria-label') || el.innerText || el.title, 100);
-    if (!label || highRisk.test(label)) return null;
+    if (el.closest('form') || el.form || el.closest('[role="form"]')) return null;
+    if (el.parentElement?.closest(selector)) return null;
+    const label = nameOf(el);
+    if (!label || highRisk.test(label) || label.includes('[…]')) return null;
     const link = el.matches('a[href]');
     let href = '';
     if (link) {
@@ -98,7 +115,7 @@ function velaGuide(options) {
       href = url.href;
     } else if (
       !el.matches(
-        'summary,button[aria-expanded],button[aria-controls],[role="tab"],[role="button"][aria-expanded],button[type="button"]'
+        'summary,button:not([type]),button[type="button" i],[role="tab"]:not(button),[role="button"]:not(button)'
       )
     )
       return null;
@@ -133,8 +150,22 @@ function velaGuide(options) {
   }
   const target = options.target;
   if (!target || !Number.isInteger(target.index)) return { error: 'changed' };
-  const el = all[target.index];
-  const current = describe(el, target.index);
+  let el = all[target.index];
+  let current = describe(el, target.index);
+  // A lazy-loading list may insert unrelated elements while the user is reading
+  // the confirmation. Only re-identify a unique link with the exact same URL.
+  if (target.kind === 'link' && (current?.href !== target.href || current?.label !== target.label)) {
+    const same = [];
+    for (let i = 0; i < Math.min(1800, all.length) && same.length < 2; i++) {
+      if (!all[i].matches('a[href]') || all[i].href !== target.href) continue;
+      const c = describe(all[i], i);
+      if (c?.label === target.label) same.push(c);
+    }
+    if (same.length === 1) {
+      current = same[0];
+      el = all[current.index];
+    }
+  }
   if (
     !current ||
     current.label !== target.label ||
@@ -146,12 +177,30 @@ function velaGuide(options) {
   }
   if (options.op === 'preview') {
     remove();
-    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-    const box = el.getBoundingClientRect(),
-      x = Math.round(box.left + Math.min(box.width * 0.48, 135)),
-      y = Math.round(box.top + box.height / 2);
-    const hit = document.elementFromPoint(x, y);
-    if (!hit || !el.contains(hit)) return { error: 'covered' };
+    // A wrapped link often has empty space at the middle of its bounding box.
+    // Check the actual line fragments and reject targets under another control.
+    const visiblePoint = () => {
+      for (const r of Array.from(el.getClientRects()).slice(0, 24)) {
+        const left = Math.max(r.left, 0),
+          top = Math.max(r.top, 0);
+        const w = Math.min(r.right, innerWidth) - left,
+          h = Math.min(r.bottom, innerHeight) - top;
+        if (w < 2 || h < 2) continue;
+        for (const f of [0.5, 0.25, 0.75]) {
+          const x = Math.floor(left + w * f),
+            y = Math.floor(top + h / 2);
+          const hit = document.elementFromPoint(x, y);
+          if (hit && el.contains(hit) && hit.closest(selector) === el) return { x, y, box: r };
+        }
+      }
+    };
+    let point = visiblePoint();
+    if (!point) {
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      point = visiblePoint();
+    }
+    if (!point) return { error: 'covered' };
+    const { x, y, box } = point;
     const overlay = document.createElement('div');
     Object.defineProperty(overlay, 'velaTarget', { value: el });
     overlay.id = id;
@@ -239,9 +288,22 @@ function velaGuide(options) {
     const cursor = document.getElementById(id);
     const hit = document.elementFromPoint(options.x, options.y);
     remove();
-    if (!cursor || cursor.velaTarget !== el || !hit || !el.contains(hit)) return { error: 'covered' };
+    if (!cursor || cursor.velaTarget !== el || !hit || !el.contains(hit) || hit.closest(selector) !== el)
+      return { error: 'covered' };
     if (el.matches('a[target="_blank"]')) location.assign(current.href);
-    else el.click();
+    else {
+      let delivered = false;
+      const observe = (event) => {
+        if (event.target === el) delivered = true;
+      };
+      el.addEventListener('click', observe, { capture: true, once: true });
+      try {
+        HTMLElement.prototype.click.call(el);
+      } finally {
+        el.removeEventListener('click', observe, true);
+      }
+      if (!delivered) return { error: 'blocked' };
+    }
     return { ok: true };
   }
   return { error: 'unknown' };

@@ -1,3 +1,9 @@
+import { shieldPanel, shieldState } from './shield.js';
+import { devicesPanel } from './devices.js';
+import { toolsPanel } from './page-tools.js';
+import { recallPanel } from './recall.js';
+import { smartPanel, groupedList } from './smart.js';
+import { paneEligible, splitCandidates } from './panes.js';
 import { extensionsPanel } from './extensions.js';
 import { updatesPanel } from './updates.js';
 import {
@@ -36,6 +42,7 @@ const titles = {
   menu: 'Меню Vela',
   spaces: 'Пространства',
   privacy: 'Приватность',
+  shield: 'Реклама и трекеры',
   passwords: 'Пароли и карты',
   cache: 'Данные и кэш',
   downloads: 'Загрузки',
@@ -45,6 +52,11 @@ const titles = {
   collections: 'Наборы вкладок',
   shortcuts: 'Быстрый доступ',
   tabs: 'Открытые вкладки',
+  resume: 'Продолжить работу',
+  smart: 'Умные вкладки',
+  devices: 'Связанные устройства',
+  pageTools: 'Инструменты страницы',
+  split: 'Две страницы',
   info: 'Сведения о странице',
   help: 'О браузере',
   extensions: 'Расширения',
@@ -65,7 +77,7 @@ const secondary = (cmd, txt) => `<button class="second" data-do="${cmd}">${txt}<
 const empty = (ico, text) => `<div class="empty">${icon(ico, 28)}<p>${text}</p></div>`;
 function pageRow(p, i, cmd, remove) {
   return `<div class="listing"><button class="option" data-do="${cmd}:${i}">${fav(p.id, 19)}
- <span>${esc(cmd === 'fast' ? p.name || sites[p.id]?.[0] || p.title : p.title)}<small>${esc(p.url.replace(/^https?:\/\//, ''))}</small></span>${p.time ? `<time>${esc(p.time)}</time>` : ''}</button>${btn(remove + ':' + i, 'X', 'Удалить «' + p.title + '»', '', 15)}</div>`;
+ <span>${esc(cmd === 'fast' ? p.name || sites[p.id]?.[0] || p.title : p.title)}<small>${esc(p.url.replace(/^https?:\/\//, ''))}</small></span>${p.time ? `<time>${esc(p.time)}</time>` : ''}</button>${!privateMode() && ['saved', 'visit'].includes(cmd) ? btn((cmd === 'saved' ? 'peekSaved:' : 'peekHistory:') + i, 'Eye', 'Быстрый просмотр', '', 16) : ''}${btn(remove + ':' + i, 'X', 'Удалить «' + p.title + '»', '', 15)}</div>`;
 }
 function pageList(list, cmd, remove) {
   return list.map((p, i) => pageRow(p, i, cmd, remove)).join('');
@@ -255,15 +267,47 @@ function browserPanel(type) {
         (s.history.length ? library('history') : '')
       : empty('History', 'Пока нет посещений');
   switch (type) {
-    case 'tabs':
+    case 'resume':
+      return recallPanel();
+    case 'smart':
+      return smartPanel();
+    case 'shield':
+      return shieldPanel();
+    case 'devices':
+      return devicesPanel();
+    case 'pageTools':
+      return toolsPanel();
+    case 'split':
       return (
-        visibleTabs()
-          .map(
-            (t) => `<div class="listing">
-  <button class="option" data-do="tab:${t.uid}">${fav(t.priv ? 'private' : current(t).id)}<span>${esc(current(t).title)}</span>${t.uid === active().uid ? icon('Check', 16) : ''}</button>
-  ${btn('close:' + t.uid, 'X', 'Закрыть вкладку', '', 15)}</div>`
+        (s.split?.includes(t.uid)
+          ? link('expandPane:' + t.uid, 'Maximize2', 'Развернуть текущую') + hr
+          : '') +
+        note('Выберите открытую страницу. Размеры можно менять, потянув за разделитель.') +
+        splitCandidates()
+          .map((other) =>
+            link(
+              'pairTab:' + other.uid,
+              'Columns2',
+              esc(current(other).title),
+              esc(new URL(current(other).url).host)
+            )
           )
           .join('') +
+        (s.android
+          ? ''
+          : note(
+              'Ещё можно перетащить вкладку к краю окна или нажать на неё с Alt. Для быстрого просмотра нажмите на ссылку с Alt.'
+            ))
+      );
+    case 'tabs':
+      return (
+        (paneEligible(t) && splitCandidates().length
+          ? link('split', 'Columns2', 'Две страницы рядом') + hr
+          : '') +
+        (!secret
+          ? link('smart', 'Combine', 'Умные вкладки', '', tag(s.settings.smartTabs ? 'Вкл' : 'Выкл')) + hr
+          : '') +
+        groupedList() +
         hr +
         link('new', 'Plus', 'Новая вкладка') +
         (s.android && !s.protectedWindow
@@ -330,8 +374,11 @@ function browserPanel(type) {
           : link('spaces', 'UserRound', 'Пространства', esc(space().name)),
         secret || s.android ? '' : link('assistant', 'Sparkles', 'Помощник Vela AI', '', key(mod + ' ⇧ A')),
         hr,
+        !secret ? link('pageTools', 'Languages', 'Перевод, ИИ и медиа') : '',
+        paneEligible(t) && splitCandidates().length ? link('split', 'Columns2', 'Две страницы рядом') : '',
         link('bookmarks', 'Bookmark', 'Закладки'),
         link('history', 'History', 'История', '', key(mac ? '⌘ Y' : 'Ctrl H')),
+        secret ? '' : link('devices', 'MonitorSmartphone', 'Связанные устройства'),
         secret ? '' : link('extensions', 'Puzzle', 'Расширения'),
         link('downloads', 'ArrowDownToLine', 'Загрузки', '', key(mac ? '⌘ ⇧ J' : 'Ctrl J')),
         home
@@ -355,6 +402,7 @@ function browserPanel(type) {
         hr +
         privacyOptions() +
         hr +
+        (secret ? '' : link('shield', 'Shield', 'Реклама и трекеры', '', tag(shieldState()))) +
         (secret ? '' : link('passwords', 'KeyRound', 'Пароли и карты')) +
         (s.windows || s.android ? link('cache', 'Database', 'Данные и кэш') : '') +
         link('history', 'History', 'История Vela')
@@ -405,7 +453,10 @@ function browserPanel(type) {
         link('history', 'History', 'История Vela', 'Записей — ' + s.history.length)
       );
     case 'history':
-      return history();
+      return (
+        (!secret ? link('resume', 'Clock3', 'Продолжить работу', 'Найти по теме на устройстве') + hr : '') +
+        history()
+      );
     case 'bookmarks':
       return (
         (!secret && !home
@@ -451,13 +502,14 @@ function browserPanel(type) {
                 ? 'Схема адреса HTTPS. Проверку сертификата выполняет системный движок.'
                 : 'Соединение по HTTP. Избегайте ввода паролей и личных данных.'
         ) +
+        (secret ? '' : link('shield', 'ShieldCheck', 'Реклама и трекеры', '', tag(shieldState()))) +
         link('privacy', 'Shield', 'Приватность') +
         link('settings', 'Settings', 'Настройки')
       );
     case 'help':
       return (
         `<div class="profile">${mark(34)}<span>Vela ${esc(s.version || '')}<small>Rust · ${s.android ? 'Android System WebView' : s.windows ? 'WebView2' : 'WebKit'}</small></span></div>` +
-        note('История, закладки и оформление хранятся на этом устройстве. Синхронизация не подключена.') +
+        note('По умолчанию данные остаются на этом устройстве. Для обмена откройте «Связанные устройства».') +
         updatesPanel() +
         hr +
         (s.android

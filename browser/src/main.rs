@@ -3,6 +3,7 @@
 mod assistant;
 mod browser;
 mod checks;
+mod devices;
 mod engine;
 mod extensions;
 mod forms;
@@ -16,6 +17,7 @@ mod platform_update;
 mod privacy;
 mod protocol;
 mod secrets;
+mod shield;
 #[cfg(any(windows, target_os = "linux", test))]
 mod shortcuts;
 mod suggestions;

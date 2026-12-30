@@ -11,6 +11,42 @@ const data = (file, type = 'image/webp') =>
   'data:' + type + ';base64,' + fs.readFileSync(file).toString('base64');
 const symbols = {};
 const icons = [
+  'Columns2',
+  'ArrowLeftRight',
+  'Maximize2',
+  'Combine',
+  'Laptop',
+  'Smartphone',
+  'QrCode',
+  'RefreshCw',
+  'Languages',
+  'BookOpen',
+  'Zap',
+  'Pause',
+  'Play',
+  'Focus',
+  'Volume2',
+  'MonitorSmartphone',
+  'BellOff',
+  'CircleHelp',
+  'ListFilter',
+  'CheckCheck',
+  'Link2',
+  'Ellipsis',
+  'Timer',
+  'MousePointerClick',
+  'BadgeCheck',
+  'Archive',
+  'Cloud',
+  'CloudOff',
+  'Unlink',
+  'Gauge',
+  'MemoryStick',
+  'ShieldOff',
+  'Clock4',
+  'Battery',
+  'RectangleHorizontal',
+  'ScreenShare',
   'Puzzle',
   'Copy',
   'FileArchive',
@@ -174,7 +210,13 @@ const nativeWindow = read('src/window.html')
       '\n' +
       read('browser/ui/wallet.css') +
       '\n' +
-      read('browser/ui/android.css') + '\n' + read('browser/ui/navigation.css') + '\n' + read('browser/ui/settings.css')
+      read('browser/ui/android.css') +
+      '\n' +
+      read('browser/ui/navigation.css') +
+      '\n' +
+      read('browser/ui/settings.css') +
+      '\n' +
+      read('browser/ui/panes.css')
   )
   .replace('/*DATA*/', () => `const LIB=${JSON.stringify({ symbols, logos, assets, thumbs })};`)
   .replace('/*BUNDLE*/', () => nativeScript.replace(/<\/script/gi, '<\\/script'))

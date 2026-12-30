@@ -3,6 +3,8 @@
 #[path = "../../../browser/src/assistant.rs"]
 mod assistant;
 mod browser;
+#[path = "../../../browser/src/devices/mod.rs"]
+mod devices;
 #[path = "../../../browser/src/extensions/mod.rs"]
 mod extensions;
 #[path = "../../../browser/src/forms.rs"]
@@ -18,6 +20,8 @@ mod privacy;
 mod protocol;
 #[path = "platform.rs"]
 mod secrets;
+#[path = "../../../browser/src/shield.rs"]
+mod shield;
 #[path = "../../../browser/src/suggestions.rs"]
 mod suggestions;
 #[path = "../../../browser/src/updates.rs"]
@@ -102,7 +106,9 @@ struct Session {
     tx: Tx,
     inbox: Receiver<Message>,
     assistant: assistant::Assistant,
+    plan_changed: bool,
     wallet: wallet::Wallet,
+    devices: devices::Hub,
     forms: forms::Forms,
     guide: guide::Driver,
     protected: bool,
@@ -131,13 +137,17 @@ impl Session {
     ) -> Self {
         let (pipe, inbox) = mpsc::channel();
         let tx = Tx { pipe, peer };
+        let wallet = wallet::Wallet::new(&root, testing, tx.clone());
+        let devices = devices::Hub::new(&root, testing, wallet.clone(), tx.clone());
         Self {
             protected,
             network: privacy::Network::new(&root),
             suggestions: Default::default(),
-            wallet: wallet::Wallet::new(&root, false, tx.clone()),
+            wallet,
+            devices,
             extensions: extensions::Manager::new(&root),
             assistant: assistant::Assistant::new(root, testing),
+            plan_changed: false,
             forms: forms::Forms::new(testing),
             guide: guide::Driver::default(),
             layout: Layout::default(),
@@ -236,7 +246,10 @@ impl Session {
                 } else if layout.id != self.layout.id {
                     self.reset(false)
                 }
+                if layout.private&&!self.layout.private && self.assistant.protect(){self.plan_changed=true;}
+                self.devices.protect(layout.private||self.protected||!self.foreground);
                 self.layout = layout;
+                if self.plan_changed && !self.protected && self.foreground && !self.layout.private{self.plan_changed=false;self.emit(Some(self.assistant.status()));}
                 self.host(raw);
                 None
             }
@@ -288,7 +301,16 @@ impl Session {
                 }
             }
             Command::Settings { passwords, cards } => self.forms.settings(passwords, cards),
-            Command::Assistant { request } => self.assistant.request(*request, &self.tx, private),
+            Command::Shield{enabled,exceptions} if !private && shield::configure(enabled,exceptions.clone()) =>
+                self.host_value(json!({"cmd":"shield","enabled":enabled})),
+            Command::ScanPair{gallery} if !private=>self.host_value(json!({"cmd":"scanPair","gallery":gallery})),
+            Command::Devices{request} if !private=>self.devices.request(*request),
+            Command::Assistant { request } => {
+                let modified=matches!(&*request,assistant::Request::Configure{..}|assistant::Request::Disconnect{});
+                let reply=self.assistant.request(*request,&self.tx,private);
+                if modified&&!private{self.devices.changed();}
+                reply
+            }
             Command::Guide { request } if !private => self.guide.request(request, page, &self.tx),
             Command::Form { request } if !private && !self.layout.covered => {
                 self.forms.request(request, page, &self.wallet, &self.tx)
@@ -341,6 +363,8 @@ impl Session {
             Command::Frame { skin, horizontal } => {
                 self.host_value(json!({"cmd":"frame","skin":skin,"horizontal":horizontal}))
             }
+            Command::PageTool{id,action,call} if !private && action.permits(self.layout.id==Some(id),self.layout.beside.is_some_and(|p|p.id==id)) =>
+                self.host_value(json!({"cmd":"pageTool","id":id,"call":call,"action":action,"script":action.script()})),
             Command::Close { id } => self.host_value(json!({"cmd":"close","id":id})),
             Command::Navigate { id, action } => {
                 self.host_value(json!({"cmd":"navigate","id":id,"action":action}))
@@ -375,7 +399,11 @@ impl Session {
                         None
                     }
                 }
+                Message::Devices(event) if !private => {
+                    self.devices.event(event, &mut self.assistant)
+                }
                 Message::Wallet(event) if !private => {
+                    self.devices.changed();
                     use wallet::Event;
                     match event {
                         Event::Reply { call, mut result } => {
@@ -391,6 +419,20 @@ impl Session {
                         Event::Fill { ticket, item } => {
                             self.forms.fill(ticket, item, page, &self.tx)
                         }
+                    }
+                }
+                Message::Assistant(assistant::Event::Authorize(rev, url))
+                    if !private && self.assistant.opening(rev) =>
+                {
+                    self.host_value(json!({"cmd":"openChatGpt","url":url}))
+                }
+                Message::Assistant(event @ assistant::Event::Plan(..)) => {
+                    let reply = self.assistant.event(event);
+                    if private {
+                        self.plan_changed |= reply.is_some();
+                        None
+                    } else {
+                        reply
                     }
                 }
                 Message::Assistant(event) if !private => self.assistant.event(event),
@@ -437,11 +479,19 @@ impl Session {
             2 => self.reset(true),
             3 => {
                 self.foreground = false;
+                self.devices.protect(true);
                 self.lock();
                 self.emit(Some(json!({"kind":"aiSuspended"})));
                 self.emit(Some(json!({"kind":"walletLocked"})));
             }
-            4 => self.foreground = true,
+            4 => {
+                self.foreground = true;
+                self.devices.protect(self.protected || self.layout.private);
+                if self.plan_changed && !self.protected && !self.layout.private {
+                    self.plan_changed = false;
+                    self.emit(Some(self.assistant.status()));
+                }
+            }
             _ => {}
         }
         self.receive(&view);
@@ -597,6 +647,7 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_blocked(
     initiator: JString,
     kind: JString,
     method: JString,
+    site: JString,
 ) -> jboolean {
     let address = string(&mut env, &address);
     if address.len() > 16384 {
@@ -614,6 +665,11 @@ pub extern "system" fn Java_app_vela_browser_NativeBridge_blocked(
     };
     let origin = string(&mut env, &initiator).to_ascii_lowercase();
     let resource = string(&mut env, &kind);
+    if resource != "main_frame"
+        && shield::blocks(domain, &string(&mut env, &site).to_ascii_lowercase())
+    {
+        return 1;
+    }
     let verb = string(&mut env, &method).to_ascii_lowercase();
     let Ok(policies) = FILTERS.read() else {
         return 0;

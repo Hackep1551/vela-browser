@@ -3,7 +3,7 @@ use crate::windows_host;
 use crate::{
     engine::{self, Engines, Host},
     privacy,
-    protocol::{Command, Id, Layout, MAX_TABS, Navigation, VERSION},
+    protocol::{Command, Id, Layout, MAX_TABS, Navigation, PageAction, VERSION},
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +23,7 @@ pub fn send(proxy: &Tx, message: Message) {
 pub enum Message {
     Command(Command),
     Page(u64, Signal),
-    Warm,
+    PageResult(PageResult),
     Route(crate::privacy::Event),
     Suggestions(Value),
     Wallet(crate::wallet::Event),
@@ -40,6 +40,7 @@ pub enum Message {
     },
     TestResult(bool),
     Assistant(crate::assistant::Event),
+    Devices(crate::devices::Event),
     Guide(crate::guide::Event),
 }
 #[derive(Debug)]
@@ -54,6 +55,7 @@ pub enum Signal {
     #[cfg(windows)]
     Icon(String),
     Popup(String, bool),
+    Preview(String),
     Download(String, bool),
     Key(&'static str),
     #[cfg(any(windows, target_os = "linux"))]
@@ -69,7 +71,23 @@ struct Probe {
     loaded: bool,
 }
 
+pub struct PageResult {
+    key: u64,
+    document: u64,
+    id: Id,
+    call: u32,
+    action: PageAction,
+    data: Value,
+}
+impl std::fmt::Debug for PageResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageResult")
+    }
+}
+
 struct Guest {
+    filter: crate::shield::Filter,
+    document: u64,
     route: Option<u64>,
     tor: Option<bool>,
     probe: Option<Probe>,
@@ -139,6 +157,8 @@ pub struct Browser {
     extensions: crate::extensions::Manager,
     guests: HashMap<Id, Guest>,
     spare: Option<Guest>,
+    #[cfg(windows)]
+    warm: Option<(u64, Instant)>,
     engines: Engines,
     _interface: WebContext,
     pub host: Host,
@@ -158,6 +178,7 @@ pub struct Browser {
     updater: crate::installer::Updater,
     pending_update: Option<crate::platform_update::Prepared>,
     assistant: crate::assistant::Assistant,
+    devices: crate::devices::Hub,
     guide: crate::guide::Driver,
 }
 impl Browser {
@@ -173,6 +194,12 @@ impl Browser {
         let wallet =
             crate::wallet::Wallet::new(&root, testing || cfg!(feature = "ui-test"), tx.clone());
         Self {
+            devices: crate::devices::Hub::new(
+                &root,
+                testing || cfg!(feature = "ui-test"),
+                wallet.clone(),
+                tx.clone(),
+            ),
             wallet,
             host,
             ui,
@@ -189,6 +216,8 @@ impl Browser {
             _interface: interface,
             guests: HashMap::new(),
             spare: None,
+            #[cfg(windows)]
+            warm: None,
             placement: Layout::default(),
             network: crate::privacy::Network::new(&root),
             suggestions: Default::default(),
@@ -231,8 +260,7 @@ impl Browser {
             self.host.window.set_visible(true);
             let _ = self.ui.focus();
         }
-        // One empty, hidden controller removes environment startup from first navigation.
-        send(&self.tx, Message::Warm);
+        // An empty home does not need a second WebView2 environment.
     }
     pub fn resize(&mut self) {
         let maximized = self.host.window.is_maximized();
@@ -248,6 +276,26 @@ impl Browser {
             self.arrange(self.placement.clone(), true);
         }
     }
+    pub fn pair_ready(&self) -> bool {
+        let Some(other) = self.placement.beside else {
+            return false;
+        };
+        let Some(left) = self.visible_view() else {
+            return false;
+        };
+        let Some(right) = self.guests.get(&other.id) else {
+            return false;
+        };
+        !right.private
+            && !right.loading
+            && !self.placement.covered
+            && left
+                .bounds()
+                .ok()
+                .zip(right.view.bounds().ok())
+                .is_some_and(|(a, b)| a.position != b.position)
+    }
+
     pub fn visible_view(&self) -> Option<&WebView> {
         self.visible
             .and_then(|id| self.guests.get(&id))
@@ -283,6 +331,17 @@ impl Browser {
     }
     pub fn check_routes(&mut self) -> Option<Instant> {
         let mut next = None;
+        #[cfg(windows)]
+        if let Some((key, deadline)) = self.warm {
+            if !self.spare.as_ref().is_some_and(|g| g.key == key) {
+                self.warm = None;
+            } else if deadline <= Instant::now() {
+                self.warm = None;
+                self.spare = None;
+            } else {
+                next = Some(deadline);
+            }
+        }
         let mut expired = Vec::new();
         for (&id, tab) in &self.guests {
             if let Some(probe) = &tab.probe {
@@ -323,7 +382,13 @@ impl Browser {
             }
             scripts
         };
+        let mut filter = crate::shield::Filter::default();
+        if !private {
+            filter.apply(&view);
+        }
         Ok(Guest {
+            filter,
+            document: 0,
             route,
             tor: endpoint.map(|e| e.tor),
             probe: endpoint.map(|e| Probe {
@@ -471,6 +536,8 @@ impl Browser {
         }
         let old = self.visible;
         let was_covered = self.placement.covered;
+        let old_side = self.placement.beside.map(|p| p.id);
+        let new_side = layout.beside.map(|p| p.id);
         if old != layout.id || layout.private {
             self.suggestions.cancel();
             if let Some(reply) = self.forms.reset() {
@@ -481,12 +548,41 @@ impl Browser {
                 self.push(m)
             }
         }
-        if let Some(id) = old
-            && Some(id) != layout.id
-            && let Some(g) = self.guests.get(&id)
-        {
-            let _ = g.view.set_visible(false);
+        for id in [old, old_side].into_iter().flatten() {
+            if Some(id) != layout.id
+                && Some(id) != new_side
+                && let Some(g) = self.guests.get(&id)
+            {
+                let _ = g.view.set_visible(false);
+                #[cfg(windows)]
+                windows_host::inactive(&g.view, true);
+            }
+        }
+        if old != layout.id {
             self.visible = None;
+        }
+        if let Some(other) = layout.beside
+            && let Some(g) = self.guests.get(&other.id)
+        {
+            let legit = !layout.private
+                && !g.private
+                && layout
+                    .id
+                    .and_then(|id| self.guests.get(&id))
+                    .is_some_and(|g| !g.private);
+            let mut secondary = layout.clone();
+            secondary.area = other.area;
+            secondary.id = Some(other.id);
+            secondary.beside = None;
+            let show = legit
+                && !layout.covered
+                && g.probe.is_none()
+                && engine::place(&g.view, &secondary, self.host.window.scale_factor());
+            #[cfg(windows)]
+            if show && old_side != new_side {
+                windows_host::inactive(&g.view, false);
+            }
+            let _ = g.view.set_visible(show);
         }
         if layout.private {
             #[cfg(windows)]
@@ -503,13 +599,20 @@ impl Browser {
             }
             self.assistant.cancel();
         }
+        if layout.private && !self.placement.private && self.assistant.protect() {
+            self.push(self.assistant.status());
+        }
+        self.devices.protect(layout.private);
         self.placement = layout;
         if let Some(id) = self.placement.id
             && let Some(tab) = self.guests.get(&id)
         {
             // A native child window would otherwise cover the credential dialog.
             // Keep its identity so the consent ticket remains bound to this document.
-            if self.placement.covered || tab.probe.is_some() {
+            if self.placement.covered
+                || tab.probe.is_some()
+                || self.placement.private != tab.private
+            {
                 let _ = tab.view.set_visible(false);
                 if !was_covered {
                     let _ = self.ui.focus();
@@ -519,6 +622,8 @@ impl Browser {
             }
             let show = engine::place(&tab.view, &self.placement, self.host.window.scale_factor());
             if show && (self.visible != Some(id) || was_covered) {
+                #[cfg(windows)]
+                windows_host::inactive(&tab.view, false);
                 let _ = tab.view.set_visible(true);
                 if self.placement.masks.is_empty() {
                     let _ = tab.view.focus();
@@ -551,16 +656,70 @@ impl Browser {
             self.native_title();
         }
     }
+    fn page_target(&self, id: Id, action: PageAction) -> Option<&Guest> {
+        if self.placement.private
+            || !action.permits(
+                self.visible == Some(id),
+                self.placement.beside.is_some_and(|p| p.id == id),
+            )
+        {
+            return None;
+        }
+        self.guests
+            .get(&id)
+            .filter(|g| !g.private && !g.loading && g.error.is_none() && g.probe.is_none())
+    }
     fn command(&mut self, command: Command) {
         match command {
+            #[cfg(windows)]
+            Command::PreparePage {} => {
+                if self.generation == 0
+                    && self.spare.is_none()
+                    && self.guests.is_empty()
+                    && !self.placement.private
+                    && let Ok(spare) = self.build(false, None)
+                {
+                    self.warm = Some((spare.key, Instant::now() + Duration::from_secs(20)));
+                    self.spare = Some(spare);
+                }
+            }
             Command::Open {
                 id,
                 url,
                 private,
                 route,
             } => self.open(id, &url, private, route),
+            Command::PageTool { id, action, call } => {
+                if let Some(g) = self.page_target(id, action) {
+                    let key = g.key;
+                    let document = g.document;
+                    let tx = self.tx.clone();
+                    let _ = g
+                        .view
+                        .evaluate_script_with_callback(&action.script(), move |raw| {
+                            let data = if raw.len() <= 48_000 {
+                                serde_json::from_str(&raw).unwrap_or_default()
+                            } else {
+                                Value::Null
+                            };
+                            send(
+                                &tx,
+                                Message::PageResult(PageResult {
+                                    key,
+                                    document,
+                                    id,
+                                    call,
+                                    action,
+                                    data,
+                                }),
+                            );
+                        });
+                }
+            }
             Command::Close { id } => {
-                if self.visible == Some(id) {
+                if self.visible == Some(id)
+                    || self.placement.beside.is_some_and(|pane| pane.id == id)
+                {
                     self.arrange(Layout::default(), false);
                 }
                 self.guests.remove(&id);
@@ -642,7 +801,34 @@ impl Browser {
                     self.push(reply)
                 }
             }
+            Command::Shield {
+                enabled,
+                exceptions,
+            } => {
+                if !self.placement.private && crate::shield::configure(enabled, exceptions) {
+                    for guest in self
+                        .guests
+                        .values_mut()
+                        .chain(self.spare.iter_mut())
+                        .filter(|g| !g.private)
+                    {
+                        guest.filter.apply(&guest.view);
+                    }
+                }
+            }
+            Command::Devices { request } => {
+                if !self.placement.private
+                    && let Some(msg) = self.devices.request(*request)
+                {
+                    self.push(msg);
+                }
+            }
             Command::Assistant { request } => {
+                let modified = matches!(
+                    &*request,
+                    crate::assistant::Request::Configure { .. }
+                        | crate::assistant::Request::Disconnect {}
+                );
                 let private = self.placement.private
                     || self
                         .visible
@@ -650,6 +836,9 @@ impl Browser {
                         .is_some_and(|t| t.private);
                 if let Some(event) = self.assistant.request(*request, &self.tx, private) {
                     self.push(event)
+                }
+                if modified && !private {
+                    self.devices.changed();
                 }
             }
             Command::Wallet { call, request } => {
@@ -770,6 +959,7 @@ impl Browser {
     }
     #[cfg(windows)]
     fn regular_view(&mut self) -> Option<&WebView> {
+        self.warm = None;
         if self.spare.is_none() && !self.guests.values().any(|g| !g.private) {
             self.spare = self.build(false, None).ok();
         }
@@ -852,6 +1042,9 @@ impl Browser {
             return;
         };
         let shown = self.visible == Some(id);
+        let beside = self.placement.beside.is_some_and(|pane| pane.id == id)
+            && !self.placement.covered
+            && !g.private;
         if let Some(probe) = &mut g.probe {
             match &signal {
                 Signal::Title(title) if title == &probe.marker => probe.verified = true,
@@ -883,6 +1076,7 @@ impl Browser {
         let mut finished = false;
         match signal {
             Signal::Starting(url) => {
+                g.document = g.document.wrapping_add(1);
                 if g.route.is_some() && g.url != url {
                     g.url = url;
                     g.title.clear();
@@ -928,7 +1122,7 @@ impl Browser {
             }
             #[cfg(any(windows, target_os = "linux"))]
             Signal::Focus => {
-                if shown {
+                if shown || beside {
                     self.push(json!({"kind":"focus","id":id}));
                 }
                 return;
@@ -936,6 +1130,19 @@ impl Browser {
             Signal::Download(name, ok) => {
                 if !g.private {
                     self.push(json!({"kind":"download","name":name,"ok":ok}));
+                }
+                return;
+            }
+            Signal::Preview(url) => {
+                if (shown || beside)
+                    && !g.private
+                    && !self.placement.covered
+                    && !g
+                        .last_popup
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+                {
+                    g.last_popup = Some(Instant::now());
+                    self.push(json!({"kind":"peek","id":id,"url":url}));
                 }
                 return;
             }
@@ -965,6 +1172,23 @@ impl Browser {
     pub fn event(&mut self, event: Message) {
         match event {
             Message::Command(c) => self.command(c),
+            Message::PageResult(PageResult {
+                key,
+                document,
+                id,
+                call,
+                action,
+                data,
+            }) => {
+                if self
+                    .page_target(id, action)
+                    .is_some_and(|g| g.key == key && g.document == document)
+                {
+                    self.push(json!({"kind":"pageTool","id":id,"call":call,"action":action,
+                        "ok":data["ok"]==true,"playing":data["playing"]==true,
+                        "text":data["text"].as_str().unwrap_or_default().chars().take(5500).collect::<String>()}));
+                }
+            }
             Message::Suggestions(reply) => {
                 if !self.placement.private {
                     self.push(reply);
@@ -988,7 +1212,13 @@ impl Browser {
                     self.push(reply)
                 }
             }
+            Message::Devices(event) => {
+                if let Some(msg) = self.devices.event(event, &mut self.assistant) {
+                    self.push(msg);
+                }
+            }
             Message::Wallet(event) => {
+                self.devices.changed();
                 use crate::wallet::Event;
                 if self.placement.private {
                     return;
@@ -1037,11 +1267,6 @@ impl Browser {
             Message::Release(result) => {
                 self.checking_updates = false;
                 self.push(json!({"kind":"release", "result":result}));
-            }
-            Message::Warm => {
-                if self.spare.is_none() && self.guests.is_empty() {
-                    self.spare = self.build(false, None).ok();
-                }
             }
             Message::Guide(event) => {
                 let page = guide_page(&self.guests, self.visible, &self.placement);

@@ -9,6 +9,20 @@ use std::{error::Error, path::PathBuf};
 use tao::window::Window;
 use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
+// Same trust level as a popup. Never route this URL to navigation, the
+// privileged UI protocol or an external application.
+pub fn peek_url(url: &str) -> Option<String> {
+    let encoded = url.strip_prefix("https://vela.browser/peek?")?;
+    if encoded.len() > 3 * crate::protocol::MAX_URL {
+        return None;
+    }
+    if encoded.contains(['&', '=', '#']) {
+        return None;
+    }
+    let (value, _) = url::form_urlencoded::parse(encoded.as_bytes()).next()?;
+    crate::protocol::web_url(&value)
+}
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // All WebViews are siblings attached to the same native top level.
@@ -219,14 +233,21 @@ impl Engines {
         } else if private {
             builder
         } else {
-            builder.with_initialization_script_for_main_only(crate::forms::watch(testing), true)
+            builder
+                .with_initialization_script_for_main_only(crate::forms::watch(testing), true)
+                .with_initialization_script_for_main_only(
+                    include_str!("../ui/peek.js").to_owned(),
+                    true,
+                )
         };
         // No web message handler or application protocol on untrusted pages.
         #[cfg(not(windows))]
         let builder = {
             let pop = tx.clone();
             builder.with_new_window_req_handler(move |url, _| {
-                if let Some(url) = privacy::address(&url, tor) {
+                if !private && let Some(url) = peek_url(&url) {
+                    send(&pop, Message::Page(key, Signal::Preview(url)));
+                } else if let Some(url) = privacy::address(&url, tor) {
                     send(&pop, Message::Page(key, Signal::Popup(url, false)));
                 }
                 wry::NewWindowResponse::Deny

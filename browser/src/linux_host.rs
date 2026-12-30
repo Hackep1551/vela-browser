@@ -32,6 +32,14 @@ pub fn shortcuts(view: &WebView, key: u64, tx: &Tx) {
     let sender = tx.clone();
     view.webview().connect_key_press_event(move |_, event| {
         let state = event.state();
+        if key != 0
+            && event
+                .keyval()
+                .name()
+                .is_some_and(|s| s.as_str() == "Escape")
+        {
+            send(&sender, Message::Page(key, Signal::Key("escape")));
+        }
         let code = event.keyval().name().and_then(|s| vk(&s));
         if let Some(cmd) = code.and_then(|v| {
             shortcut(

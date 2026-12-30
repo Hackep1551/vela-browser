@@ -19,6 +19,13 @@ export function settingsPage() {
       'SlidersHorizontal',
       [
         link('spaces', 'UserRound', 'Пространства', esc(space().name)),
+        link(
+          'devices',
+          'MonitorSmartphone',
+          'Связанные устройства',
+          'Синхронизация с телефоном без аккаунта'
+        ),
+        link('smart', 'Combine', 'Умные вкладки', 'Группировка сайтов, повторы и экономия памяти'),
         toggle(
           'restoreSession',
           'Продолжить с прежних вкладок',
@@ -62,6 +69,7 @@ export function settingsPage() {
             '. Отключено в приватных вкладках.'
         ),
         link('history', 'History', 'История поиска и посещений', 'Просмотреть и очистить'),
+        link('resume', 'Clock3', 'Продолжить работу', 'По темам и дням, без обращения к ИИ'),
       ],
     ],
     [
@@ -69,6 +77,7 @@ export function settingsPage() {
       'Приватность',
       'Shield',
       [
+        link('shield', 'Shield', 'Реклама и трекеры', 'Блокировка известных сетей и исключения для сайтов'),
         link('privacy', 'ShieldCheck', 'Суперприватный режим', 'Встроенный Tor или свой SOCKS5-прокси'),
         link('private', 'EyeOff', 'Открыть приватную вкладку', 'Без записи истории, с обычным соединением'),
         s.windows || s.android

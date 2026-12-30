@@ -615,7 +615,9 @@
   border-radius: 10px;
   gap: 5px;
 }
-.ai-tools .tool.ai-available {color:var(--accent);}
+.ai-tools .tool.ai-available {
+  color: var(--accent);
+}
 .ai-tools [aria-pressed='true'] {
   background: var(--selected);
   color: var(--accent);
@@ -752,4 +754,108 @@
   .toolbar .extras .top-download {
     display: none;
   }
+}
+
+#assistant .ai-plan-login {
+  width: 100%;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 14px/1.2 var(--font, system-ui);
+  background: var(--ink);
+  color: var(--base);
+  border: 1px solid var(--stroke);
+  border-radius: 22px;
+  padding: 10px 16px;
+}
+#assistant .ai-plan-login:hover {
+  opacity: 0.87;
+}
+.ai-plan-card,
+.ai-plan-off {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ai-plan-card {
+  padding: 14px;
+  background: var(--surface);
+  border-radius: 18px;
+}
+.ai-plan-wait,
+.ai-plan-address,
+.ai-plan-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ai-plan-address {
+  font-size: 15px;
+  font-weight: 600;
+}
+.ai-plan-address svg,
+.ai-plan-wait svg {
+  color: var(--accent);
+  flex: none;
+}
+.ai-plan-links {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+}
+.ai-plan-address small,
+.ai-plan-off small,
+.plan-welcome p {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ai-plan-off small {
+  text-align: center;
+}
+.ai-or {
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.ai-or::before,
+.ai-or::after {
+  content: '';
+  height: 1px;
+  background: var(--stroke);
+  flex: 1;
+}
+#assistant .ai-plan-link,
+#assistant #ai-usage {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 550;
+  min-height: 28px;
+  padding: 4px;
+}
+#assistant .ai-plan-alert {
+  color: #e37a71;
+  font-size: 13px;
+}
+#assistant .plan-welcome h3 {
+  font-size: 16px;
+  line-height: 1.4;
+  margin-bottom: 8px;
+}
+#assistant #ai-usage {
+  margin: 4px auto 0;
+}
+#assistant #ai-usage:not([hidden]) + #ai-model-chip {
+  margin-top: 0;
+}
+#assistant #plan-model {
+  max-width: 100%;
 }

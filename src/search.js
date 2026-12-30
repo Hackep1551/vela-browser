@@ -1,10 +1,12 @@
 import { $, $$, esc, icon, fav } from './kit.js';
 import { current, engines, privateMode, state as s } from './model.js';
+import { recallPrefix, isRecall } from './recall.js';
 import { appear } from './motion.js';
 
 function online(q) {
   return (
     s.settings.suggestions &&
+    !recallPrefix(q) &&
     !privateMode() &&
     q.length >= 2 &&
     q.length <= 120 &&
@@ -147,7 +149,7 @@ export function createSearch({ send, schedule, submit, save, choose }) {
       const i = values.push(value) - 1,
         history = kind === 'past';
       const symbol = history ? 'History' : kind === 'now' ? 'ArrowRight' : 'Search';
-      return `<div class="query-row ${kind}" role="presentation"><button role="option" aria-selected="false" data-do="query:${i}" id="option${i}">${icon(symbol, 17)}<span dir="auto">${esc(value)}</span>${kind === 'now' ? '<small>Перейти</small>' : ''}</button>${history ? `<button class="forget-query" aria-label="Удалить запрос «${esc(value)}»" title="Удалить запрос" data-do="forgetQuery:${i}" tabindex="-1">${icon('X', 15)}</button>` : ''}</div>`;
+      return `<div class="query-row ${kind}" role="presentation"><button role="option" aria-selected="false" data-do="query:${i}" id="option${i}">${icon(symbol, 17)}<span dir="auto">${esc(value)}</span>${kind === 'now' ? (isRecall(q) ? '<small>Найти в Vela</small>' : '<small>Перейти</small>') : ''}</button>${history ? `<button class="forget-query" aria-label="Удалить запрос «${esc(value)}»" title="Удалить запрос" data-do="forgetQuery:${i}" tabindex="-1">${icon('X', 15)}</button>` : ''}</div>`;
     };
     const label = (x) => `<div class="suggest-label">${esc(x)}</div>`;
     list.innerHTML =

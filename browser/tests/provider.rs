@@ -54,8 +54,8 @@ fn answer(body: &Value) -> Option<(String, bool)> {
         std::thread::sleep(Duration::from_secs(3));
         return reply("Unexpected delayed answer");
     }
-    if request.contains("TEST_NO_TOOLS") {
-        return tool("read", "read_page", json!({}));
+    if request.contains("TEST_BAD_TOOL") {
+        return tool("invalid", "unavailable_tool", json!({}));
     }
     if request.contains("TEST_READ") && enabled {
         return tool("read", "read_page", json!({}));
@@ -73,8 +73,7 @@ fn answer(body: &Value) -> Option<(String, bool)> {
     if request.contains("TEST_INFO") && content.contains("Показать маршрут") {
         return reply("Фрагмент получен.");
     }
-    if request.contains("TEST_CHAT")
-        && (!body["tools"].is_null() || all.contains("Показать маршрут"))
+    if request.contains("TEST_CHAT") && (!enabled || all.contains("Показать маршрут"))
     {
         return None;
     }

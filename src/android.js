@@ -42,7 +42,8 @@ export function createPhoneUI({ api, ai, wallet, navigation, schedule }) {
       }, 30);
   });
   window.__velaBack = () => {
-    if (wallet.covers()) wallet.dismiss();
+    if ($('#peek:not([hidden])')) api.action('peekClose');
+    else if (wallet.covers()) wallet.dismiss();
     else if ($('#modal[open],#drawer[open],#suggestions,#engine-menu') || s.mobile) api.action('dismiss');
     else if (document.body.classList.contains('ai-open')) ai.toggle(false);
     else if (document.activeElement?.matches('input,textarea')) document.activeElement.blur();

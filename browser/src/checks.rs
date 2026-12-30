@@ -162,6 +162,14 @@ impl Check {
                 b.push(json!({"kind":"checked","ok":ok}));
                 None
             }
+            "pair-active" => {
+                b.push(json!({"kind":"checked","ok":b.page_count()==2&&b.pair_ready()}));
+                None
+            }
+            "peek-active" => {
+                b.push(json!({"kind":"checked","ok":b.page_count()==3&&b.visible_view().and_then(|v|v.url().ok()).is_some_and(|url|url.ends_with("/second"))}));
+                None
+            }
             "one-active" => {
                 b.push(
                     json!({"kind":"checked","ok":b.page_count()==1&&b.visible_view().is_some()}),
@@ -425,7 +433,7 @@ pub fn serve() -> Result<String, Box<dyn Error>> {
                 let body = format!(
                     r#"<!doctype html><meta charset="utf-8"><title>Vela {label}</title>
                 <style>body{{font:21px sans-serif;height:3000px;background:#d7eefc}}</style><h1>{label}</h1>
-                <button type="button" id="route" data-count="0" onclick="this.dataset.count=Number(this.dataset.count)+1;document.title='Vela Route'">Показать маршрут</button>
+                <button id="route" data-count="0" onclick="this.dataset.count=Number(this.dataset.count)+1;document.title='Vela Route'">Показать маршрут</button>
                 <span hidden>invisible-fixture</span><form><span>1234-hidden</span></form>
                 <input id="field"><a id="link" href="/redirect">Follow</a>
                 <a target="_blank" href="/third">New tab</a>

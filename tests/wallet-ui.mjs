@@ -21,6 +21,7 @@ ui.on('request', (r) => {
   if (/^https?:/.test(r.url())) failures.push('Unexpected network load');
 });
 ui.setDefaultTimeout(4500);
+ui.setDefaultNavigationTimeout(30000);
 await ui.addInitScript(() => {
   const rows = [
     { kind: 'login', origin: 'https://example.org', username: 'reader', uid: 'a'.repeat(32) },

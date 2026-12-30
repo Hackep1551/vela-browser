@@ -25,7 +25,10 @@ final class GuestLayer extends FrameLayout {
     }
 
     void place(JSONObject layout, float density) {
-        JSONObject area = layout.optJSONObject("area");
+        place(layout, layout.optJSONObject("area"), density);
+    }
+
+    void place(JSONObject layout, JSONObject area, float density) {
         covered = layout.optBoolean("covered");
         if (area == null || covered) {
             setVisibility(INVISIBLE);
