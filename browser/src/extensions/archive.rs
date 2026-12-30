@@ -1,17 +1,18 @@
-use super::{Error, crx};
+use super::{Error, crx, manifest};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Cursor, Read},
 };
 
-const ARCHIVE_LIMIT: usize = 24 * 1024 * 1024;
+pub(super) const ARCHIVE_LIMIT: usize = 24 * 1024 * 1024;
 const TOTAL: usize = 48 * 1024 * 1024;
 const FILES: usize = 2500;
 const BAD: &str = "Выберите ZIP с manifest.json или подписанный пакет CRX3.";
 const PATH: &str = "Пакет содержит недопустимый путь, ссылку или повторяющийся файл.";
-const LIMIT: &str =
+pub(super) const LIMIT: &str =
     "Слишком большой пакет. До 24 МБ в архиве, 48 МБ после распаковки и 2500 файлов.";
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -108,9 +109,9 @@ impl Upload {
         } else {
             let file = self.files.remove("package").ok_or(BAD)?;
             let bytes = if file.starts_with(b"Cr24") {
-                let (zip,key)=crx::verified(&file).ok_or("Проверка подписи CRX3 не пройдена. Нужен оригинальный пакет с поддерживаемой подписью.")?;
-                signer = Some(key);
-                zip
+                let verified = crx::verified(&file).ok_or("Проверка подписи CRX3 не пройдена. Нужен оригинальный пакет с поддерживаемой подписью.")?;
+                signer = Some(verified.developer);
+                verified.zip
             } else if file.starts_with(b"PK\x03\x04") {
                 &file
             } else {
@@ -118,21 +119,44 @@ impl Upload {
             };
             unzip(bytes)?
         };
-        let prefix = prefix(&entries)?;
-        let mut files = Files::new();
-        let mut names = HashSet::new();
-        for (path, data) in entries {
-            let name = path.strip_prefix(&prefix).ok_or(PATH)?;
-            if name.starts_with("_metadata/") {
-                continue;
-            }
-            if !valid(name) || !names.insert(name.to_lowercase()) {
-                return Err(PATH);
-            }
-            files.insert(name.into(), data);
-        }
-        Ok(Bundle { files, signer })
+        normalize(entries, signer)
     }
+}
+
+/// A store URL can never take the local ZIP/CRX fallback, even if the
+/// response is a perfectly valid self-signed extension.
+pub(super) fn from_store(file: &[u8], id: &str) -> Result<Bundle, Error> {
+    if file.len() > ARCHIVE_LIMIT {
+        return Err(LIMIT);
+    }
+    let verified = crx::verified(file).filter(|v| v.publisher).ok_or(
+        "Не удалось проверить подписи Chrome Web Store и разработчика. Установка отменена.",
+    )?;
+    if manifest::chrome_id(&Sha256::digest(&verified.developer)) != id {
+        return Err("Пакет не соответствует странице расширения. Установка отменена.");
+    }
+    let entries = unzip(verified.zip)?;
+    if !entries.contains_key("manifest.json") {
+        return Err(BAD);
+    }
+    normalize(entries, Some(verified.developer))
+}
+
+fn normalize(entries: Files, signer: Option<Vec<u8>>) -> Result<Bundle, Error> {
+    let prefix = prefix(&entries)?;
+    let mut files = Files::new();
+    let mut names = HashSet::new();
+    for (path, data) in entries {
+        let name = path.strip_prefix(&prefix).ok_or(PATH)?;
+        if name.starts_with("_metadata/") {
+            continue;
+        }
+        if !valid(name) || !names.insert(name.to_lowercase()) {
+            return Err(PATH);
+        }
+        files.insert(name.into(), data);
+    }
+    Ok(Bundle { files, signer })
 }
 
 fn prefix(files: &Files) -> Result<String, Error> {

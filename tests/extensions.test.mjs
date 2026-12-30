@@ -55,9 +55,66 @@ test('mobile storage uses only its own port, accepts callback and promise syntax
   assert.deepEqual(events, [['local', 2, 3]]);
 });
 
+test('mobile sync settings stay on the device in a distinct area with scoped change events', async () => {
+  const api = { runtime: {} };
+  const buckets = { local: new Map(), sync: new Map() };
+  const seen = [];
+  const port = {
+    postMessage(message) {
+      const [call, action, ...args] = JSON.parse(message);
+      const reply = [call, 'ok'];
+      const name = action.startsWith('sync.') ? 'sync' : 'local';
+      const op = action.replace(/^sync\./, '');
+      const data = buckets[name];
+      if (op === 'get') reply.push(...[...data].flat());
+      if (op === 'clear') data.clear();
+      if (op === 'remove') for (const k of args) data.delete(k);
+      if (op === 'set') {
+        const [key, value] = args;
+        if (name === 'sync' && key.length + value.length > 8192) reply[1] = 'error';
+        else {
+          const diff = ['', name === 'sync' ? 'sync.change' : 'change', key, data.get(key) ?? null, value];
+          data.set(key, value);
+          queueMicrotask(() => port.onmessage({ data: JSON.stringify(diff) }));
+        }
+      }
+      queueMicrotask(() => port.onmessage({ data: JSON.stringify(reply) }));
+    },
+  };
+  attach(api, port);
+  const { local, sync, onChanged } = api.storage;
+  assert.equal(sync.QUOTA_BYTES, 102400);
+  assert.equal(sync.QUOTA_BYTES_PER_ITEM, 8192);
+  assert.equal(sync.MAX_ITEMS, 512);
+  const event = (changes) => seen.push(['sync only', changes.flag.newValue]);
+  sync.onChanged.addListener(event);
+  assert(!local.onChanged.hasListener(event));
+  onChanged.addListener((changes, area) => seen.push([area, changes.flag.newValue]));
+  await sync.set({ flag: true });
+  await local.set({ flag: false });
+  assert.deepEqual(seen, [
+    ['sync', true],
+    ['sync only', true],
+    ['local', false],
+  ]);
+  assert.deepEqual({ ...(await new Promise((cb) => sync.get({ flag: false }, cb))) }, { flag: true });
+  assert.deepEqual({ ...(await local.get()) }, { flag: false });
+  assert.equal(await sync.getBytesInUse(), 8);
+  await assert.rejects(sync.set({ flag: 'x'.repeat(8192) }), /quota/);
+  assert.equal((await sync.get('flag')).flag, true);
+  sync.onChanged.removeListener(event);
+  await sync.remove('flag');
+  assert.equal(await sync.getBytesInUse(), 0);
+  await sync.set({ flag: 1 });
+  await sync.clear();
+  assert.deepEqual(Array.from(await sync.getKeys()), []);
+  assert.equal((await local.get('flag')).flag, false);
+  assert.equal(seen.filter(([k]) => k === 'sync only').length, 1);
+});
+
 test('portable extensions match host, frame and path before running scripts or connecting storage', () => {
   const source = text('../browser/src/extensions/scope.js');
-  function run(url, nested = false) {
+  function run(url, nested = false, matches = ['https://*.example.org/*']) {
     const result = {};
     const world = {
       location: new URL(url),
@@ -72,7 +129,7 @@ test('portable extensions match host, frame and path before running scripts or c
     };
     const install = runInNewContext(source, world);
     const rule = {
-      matches: ['https://*.example.org/*'],
+      matches,
       exclude_matches: ['https://*.example.org/private*'],
       include_globs: [],
       exclude_globs: [],
@@ -104,4 +161,11 @@ test('portable extensions match host, frame and path before running scripts or c
   ])
     assert.deepEqual(run(url), {});
   assert.deepEqual(run('https://example.org/', true), {});
+  for (const url of [
+    'https://vela.browser/',
+    'https://chromewebstore.google.com/detail/example/',
+    'https://chrome.google.com/webstore/detail/example',
+  ])
+    assert.deepEqual(run(url, false, ['<all_urls>']), {});
+  assert.equal(run('https://example.org/', false, ['<all_urls>']).name, 'Fixture');
 });

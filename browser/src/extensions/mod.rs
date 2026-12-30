@@ -5,6 +5,7 @@ mod crx;
 mod manifest;
 #[cfg(any(target_os = "android", test))]
 pub mod rules;
+mod store;
 #[cfg(windows)]
 pub mod windows;
 
@@ -18,8 +19,10 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 pub type Error = &'static str;
 const STORE: Error = "Не удалось сохранить расширение. Проверьте доступ к папке профиля.";
@@ -41,6 +44,11 @@ pub enum Request {
         data: String,
     },
     Inspect,
+    Store {
+        id: String,
+        #[serde(default)]
+        major: u16,
+    },
     Cancel,
     Install {
         id: String,
@@ -63,6 +71,7 @@ pub enum Request {
 pub enum Event {
     Inspected {
         call: u64,
+        cancel: Arc<Notify>,
         outcome: Result<Box<Staged>, Error>,
     },
     #[cfg(windows)]
@@ -139,6 +148,7 @@ pub struct Manager {
     upload: Option<Upload>,
     staged: Option<Box<Staged>>,
     busy: Option<u64>,
+    inspection: Option<Arc<Notify>>,
     #[cfg(windows)]
     change: Option<Change>,
 }
@@ -156,9 +166,19 @@ fn save(folder: &Path, record: &Record) -> Result<(), Error> {
     Ok(())
 }
 
-fn inspect(root: &Path, upload: Upload) -> Result<Box<Staged>, Error> {
-    let mut bundle = upload.finish()?;
-    let parsed = manifest::parse(&mut bundle, cfg!(windows))?;
+enum Source {
+    Local(Upload),
+    Store { id: String, major: u16 },
+}
+
+fn inspect(root: &Path, source: Source, cancel: &Notify) -> Result<Box<Staged>, Error> {
+    let web_store = matches!(source, Source::Store { .. });
+    let mut bundle = match source {
+        Source::Local(upload) => upload.finish()?,
+        Source::Store { id, major } => store::download(&id, major, cancel)?,
+    };
+    let mut parsed = manifest::parse(&mut bundle, cfg!(windows))?;
+    parsed.details.web_store = web_store;
     fs::create_dir_all(root).map_err(|_| STORE)?;
     let folder = tempfile::Builder::new()
         .prefix(".preview-")
@@ -193,6 +213,18 @@ fn inspect(root: &Path, upload: Upload) -> Result<Box<Staged>, Error> {
     }))
 }
 
+// Portable profiles persist the compiled script. Keep older packages
+// working across an upgrade while applying the current store exclusion.
+fn cached_script(code: String) -> String {
+    if code.is_empty() || code.starts_with(include_str!("scope.js").trim().trim_end_matches(';')) {
+        code
+    } else {
+        format!(
+            "if(location.hostname!=='chromewebstore.google.com' && !(location.hostname==='chrome.google.com' && location.pathname.startsWith('/webstore'))){{\n{code}\n}}"
+        )
+    }
+}
+
 fn read_record(folder: &Path, id: &str) -> Option<Record> {
     if !valid_id(id) || !fs::symlink_metadata(folder).ok()?.is_dir() {
         return None;
@@ -212,7 +244,7 @@ fn read_record(folder: &Path, id: &str) -> Option<Record> {
         if !info.is_file() || info.len() > manifest::MAX_CODE as u64 {
             return None;
         }
-        record.script = Some(fs::read_to_string(script).ok()?);
+        record.script = Some(cached_script(fs::read_to_string(script).ok()?));
     }
     #[cfg(target_os = "android")]
     if record.details.network_rules > 0 {
@@ -253,6 +285,7 @@ impl Manager {
             upload: None,
             staged: None,
             busy: None,
+            inspection: None,
             #[cfg(windows)]
             change: None,
         }
@@ -283,16 +316,70 @@ impl Manager {
             .collect()
     }
     pub fn clear_preview(&mut self) {
+        if let Some(cancel) = self.inspection.take() {
+            cancel.notify_one();
+            self.busy = None;
+        }
         self.upload = None;
         self.staged = None;
     }
 
-    pub fn request(&mut self, call: u64, request: Request, tx: &Tx) -> Effect {
+    /// The shell knows the selected ID, but only the host knows which URL
+    /// the guest has actually committed. Bind both download and approval.
+    fn listing_matches(&self, request: &Request, at: &str) -> bool {
+        match request {
+            Request::Store { id, .. } => store::listing(at).as_ref() == Some(id),
+            Request::Install { id }
+                if self.staged.as_ref().is_some_and(|v| v.details.web_store) =>
+            {
+                store::listing(at).as_ref() == Some(id)
+            }
+            _ => true,
+        }
+    }
+
+    pub fn request(&mut self, call: u64, request: Request, tx: &Tx, at: &str) -> Effect {
+        if matches!(request, Request::Cancel) {
+            self.clear_preview();
+            return reply(call, Value::Null);
+        }
         if self.busy.is_some() {
             return Effect::Reply(error(call, BUSY));
         }
+        if !self.listing_matches(&request, at) {
+            self.clear_preview();
+            return Effect::Reply(error(
+                call,
+                "Страница изменилась. Откройте нужное расширение в Chrome Web Store ещё раз.",
+            ));
+        }
         self.run(call, request, tx)
             .unwrap_or_else(|reason| Effect::Reply(error(call, reason)))
+    }
+
+    fn preview(&mut self, call: u64, source: Source, tx: &Tx) -> Result<Effect, Error> {
+        self.clear_preview();
+        let root = self.root.clone();
+        let sender = tx.clone();
+        let cancel = Arc::new(Notify::new());
+        let worker = cancel.clone();
+        std::thread::Builder::new()
+            .name("extension-preview".into())
+            .spawn(move || {
+                let outcome = inspect(&root, source, &worker);
+                send(
+                    &sender,
+                    Message::Extensions(Event::Inspected {
+                        call,
+                        cancel: worker,
+                        outcome,
+                    }),
+                );
+            })
+            .map_err(|_| BUSY)?;
+        self.busy = Some(call);
+        self.inspection = Some(cancel);
+        Ok(Effect::Pending)
     }
 
     fn run(&mut self, call: u64, request: Request, tx: &Tx) -> Result<Effect, Error> {
@@ -310,20 +397,20 @@ impl Manager {
             Request::Cancel => self.clear_preview(),
             Request::Inspect => {
                 let upload = self.upload.take().ok_or(MISSING)?;
-                let root = self.root.clone();
-                let sender = tx.clone();
-                std::thread::Builder::new()
-                    .name("extension-preview".into())
-                    .spawn(move || {
-                        let outcome = inspect(&root, upload);
-                        send(
-                            &sender,
-                            Message::Extensions(Event::Inspected { call, outcome }),
-                        );
-                    })
-                    .map_err(|_| BUSY)?;
-                self.busy = Some(call);
-                return Ok(Effect::Pending);
+                return self.preview(call, Source::Local(upload), tx);
+            }
+            Request::Store { id, major } => {
+                self.clear_preview();
+                if !valid_id(&id) {
+                    return Err(MISSING);
+                }
+                if self.records.contains_key(&id) || self.root.join(&id).exists() {
+                    return Err("Это расширение уже установлено.");
+                }
+                if self.records.len() >= MAX_EXTENSIONS {
+                    return Err("Сначала удалите одно из установленных расширений.");
+                }
+                return self.preview(call, Source::Store { id, major }, tx);
             }
             Request::Install { id } => {
                 let staged = self.staged.take().ok_or(MISSING)?;
@@ -492,10 +579,22 @@ impl Manager {
 
     pub fn event(&mut self, event: Event) -> Effect {
         match event {
-            Event::Inspected { call, outcome } => {
-                if self.busy != Some(call) {
+            Event::Inspected {
+                call,
+                cancel,
+                outcome,
+            } => {
+                // A reloaded shell can reuse a call number. A late worker
+                // must never restore the canceled preview over a later one.
+                if self.busy != Some(call)
+                    || !self
+                        .inspection
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                {
                     return Effect::Pending;
                 }
+                self.inspection = None;
                 self.busy = None;
                 match outcome {
                     Ok(stage) => {
@@ -503,11 +602,120 @@ impl Manager {
                         self.staged = Some(stage);
                         result
                     }
-                    Err(reason) => Effect::Reply(error(call, reason)),
+                    Err(reason) => {
+                        let mut data = error(call, reason);
+                        if store::retryable(reason) {
+                            data["retryable"] = json!(true);
+                        }
+                        Effect::Reply(data)
+                    }
                 }
             }
             #[cfg(windows)]
             Event::Native { call, outcome } => self.complete(call, outcome),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "abcdefghijklmnopefghefghijklabcd";
+
+    #[test]
+    fn old_cached_scripts_gain_a_store_guard_without_rewriting_new_ones() {
+        let new = format!(
+            "{}(test);",
+            include_str!("scope.js").trim().trim_end_matches(';')
+        );
+        assert_eq!(cached_script(new.clone()), new);
+        assert!(cached_script(String::new()).is_empty());
+        let old = cached_script("previousScope();".into());
+        assert!(old.starts_with("if(location.hostname!=='chromewebstore.google.com'"));
+        assert!(old.contains("previousScope();"));
+    }
+
+    fn staged(web_store: bool) -> Box<Staged> {
+        Box::new(Staged {
+            folder: tempfile::tempdir().unwrap(),
+            details: Details {
+                id: ID.into(),
+                web_store,
+                ..Default::default()
+            },
+            script: None,
+            #[cfg(target_os = "android")]
+            policy: None,
+        })
+    }
+
+    #[test]
+    fn both_store_steps_require_the_active_listing_but_local_files_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(root.path());
+        let store = Request::Store {
+            id: ID.into(),
+            major: 149,
+        };
+        let approve = Request::Install { id: ID.into() };
+        let good = format!("https://chromewebstore.google.com/detail/name/{ID}?hl=ru");
+        assert!(manager.listing_matches(&store, &good));
+        assert!(manager.listing_matches(&approve, ""));
+        manager.staged = Some(staged(true));
+        assert!(manager.listing_matches(&approve, &good));
+        for at in [
+            "",
+            "https://example.org/",
+            "https://chromewebstore.google.com/detail/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!manager.listing_matches(&store, at));
+            assert!(!manager.listing_matches(&approve, at));
+        }
+        manager.staged = Some(staged(false));
+        assert!(manager.listing_matches(&approve, "https://example.org/"));
+        assert!(
+            serde_json::from_value::<Request>(json!({"op":"store","id":ID,"url":good})).is_err()
+        );
+    }
+
+    #[test]
+    fn a_late_preview_cannot_win_after_cancel_or_reuse_of_a_call_number() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(root.path());
+        let old = Arc::new(Notify::new());
+        manager.busy = Some(7);
+        manager.inspection = Some(old.clone());
+        manager.clear_preview();
+        assert!(manager.busy.is_none());
+        let new = Arc::new(Notify::new());
+        manager.busy = Some(7);
+        manager.inspection = Some(new.clone());
+        let previous = staged(true);
+        let old_path = previous.folder.path().to_owned();
+        assert!(matches!(
+            manager.event(Event::Inspected {
+                call: 7,
+                cancel: old,
+                outcome: Ok(previous)
+            }),
+            Effect::Pending
+        ));
+        assert!(!old_path.exists());
+        assert!(manager.staged.is_none());
+        assert_eq!(manager.busy, Some(7));
+        let now = staged(true);
+        let path = now.folder.path().to_owned();
+        assert!(matches!(
+            manager.event(Event::Inspected {
+                call: 7,
+                cancel: new,
+                outcome: Ok(now)
+            }),
+            Effect::Reply(_)
+        ));
+        assert!(path.is_dir());
+        assert!(manager.staged.is_some());
+        manager.clear_preview();
+        assert!(!path.exists());
     }
 }

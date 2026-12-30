@@ -256,7 +256,7 @@ impl Session {
                         extensions::Request::Remove { id } => Some(id.clone()),
                         _ => None,
                     };
-                    let effect = self.extensions.request(call, *request, &self.tx);
+                    let effect = self.extensions.request(call, *request, &self.tx, &view.at);
                     if let Some(id) = removing
                         && matches!(effect, extensions::Effect::Scripts(_))
                     {

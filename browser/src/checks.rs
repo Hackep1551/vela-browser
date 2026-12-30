@@ -17,6 +17,8 @@ pub struct Check {
     started: Instant,
     online: bool,
     extensions: bool,
+    #[cfg(feature = "ui-test")]
+    store: bool,
     search: bool,
     local_model: bool,
     local_site: Option<String>,
@@ -26,14 +28,16 @@ pub struct Check {
 }
 impl Check {
     pub fn from_args(args: &[String]) -> Result<Option<Self>, Box<dyn Error>> {
-        let extensions = args.iter().any(|v| v == "--check-extensions");
+        let store = cfg!(feature = "ui-test") && args.iter().any(|v| v == "--check-store");
+        let extensions = store || args.iter().any(|v| v == "--check-extensions");
         let search = args.iter().any(|v| v == "--check-search");
         let local_port = args
             .iter()
             .find_map(|v| v.strip_prefix("--check-local-ai="))
             .map(str::parse::<u16>)
             .transpose()?;
-        let online = local_port.is_some() || search || args.iter().any(|v| v == "--check-online");
+        let online =
+            store || local_port.is_some() || search || args.iter().any(|v| v == "--check-online");
         if !online && !extensions && !args.iter().any(|v| v == "--check") {
             return Ok(None);
         }
@@ -59,6 +63,8 @@ impl Check {
             started: Instant::now(),
             online,
             extensions,
+            #[cfg(feature = "ui-test")]
+            store,
             search,
             local_model: local_port.is_some(),
             local_site: if local_port.is_some() && args.iter().any(|v| v == "--with-tools") {
@@ -82,13 +88,20 @@ impl Check {
     }
     pub fn start(&self, b: &Browser) {
         self.log("interface");
+        let extension_test = include_str!("../tests/extensions.js");
+        #[cfg(feature = "ui-test")]
+        let extension_test = if self.store {
+            include_str!("../tests/store.js")
+        } else {
+            extension_test
+        };
         let js = format!(
             "({})({},{},{},{});",
             include_str!("../tests/check.js"),
             json!({"online":self.online,"extensions":self.extensions,"search":self.search,"localModel":self.local_model,"localSite":self.local_site,"base":self.base,"restarting":self.restarting,"linux":cfg!(target_os="linux"),"windows":cfg!(windows)}),
             include_str!("../tests/assistant.js"),
             include_str!("../tests/wallet.js"),
-            include_str!("../tests/extensions.js")
+            extension_test
         );
         let _ = b.ui.evaluate_script(&js);
     }
@@ -159,18 +172,47 @@ impl Check {
                 }
                 None
             }
-            "extension-enabled" | "extension-absent" if !self.online => {
+            "extension-injected" | "extension-enabled" | "extension-absent" if !self.online => {
                 if let Some(view) = b.visible_view() {
                     let sender = b.sender();
-                    let test = if s == "extension-enabled" {
+                    let test = if s == "extension-injected" {
+                        "document.documentElement.dataset.velaInjected==='yes' && window.ipc===undefined"
+                    } else if s == "extension-enabled" {
                         "document.documentElement.dataset.velaExample==='installed' && getComputedStyle(document.body).getPropertyValue('--vela-check').trim()==='ok' && window.ipc===undefined"
                     } else {
-                        "!document.documentElement.dataset.velaExample && !getComputedStyle(document.body).getPropertyValue('--vela-check') && window.ipc===undefined"
+                        "!document.documentElement.dataset.velaInjected && !document.documentElement.dataset.velaExample && !getComputedStyle(document.body).getPropertyValue('--vela-check') && window.ipc===undefined"
                     };
                     let _ = view.evaluate_script_with_callback(test, move |v| {
                         send(&sender, Message::TestResult(v == "true"))
                     });
                 }
+                None
+            }
+            #[cfg(feature = "ui-test")]
+            "store-consent" | "store-css" if self.store => {
+                let Some(view) = b.visible_view() else {
+                    b.push(json!({"kind":"checked","ok":false}));
+                    return None;
+                };
+                let script = if s == "store-consent" {
+                    // Only in the temporary UI-test profile. Decline optional
+                    // cookies on the store's interstitial, if present.
+                    r#"(()=>{
+                        if(location.origin!=='https://consent.google.com')return false;
+                        const next=new URL(location.href).searchParams.get('continue');
+                        if(!next?.startsWith('https://chromewebstore.google.com/'))return false;
+                        const button=[...document.querySelectorAll('button')].find(b=>
+                            /^(Reject all|Отклонить вс[её]|Отказаться от всех|Alle ablehnen)$/i.test(b.innerText.trim()) && b.getClientRects().length);
+                        if(!button)return false;
+                        setTimeout(()=>button.click(),50);return true;
+                    })()"#
+                } else {
+                    "location.origin==='https://news.ycombinator.com' && !window.ipc && getComputedStyle(document.body).backgroundColor==='rgb(23, 23, 23)'"
+                };
+                let sender = b.sender();
+                let _ = view.evaluate_script_with_callback(script, move |v| {
+                    send(&sender, Message::TestResult(v == "true"))
+                });
                 None
             }
             "probe" if !self.online => {

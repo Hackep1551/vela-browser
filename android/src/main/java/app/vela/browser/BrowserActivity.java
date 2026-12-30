@@ -24,7 +24,9 @@ import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -286,9 +288,13 @@ public final class BrowserActivity extends ComponentActivity {
         if (finishing || bridge == null || shell == null)
             return;
         Tab active = shown;
-        boolean live = active != null && !active.secret && !active.loading && !active.failed && !paused
-                && layer.available() && media == null;
-        String url = live ? active.web.getUrl() : "";
+        boolean pageReady = active != null && !active.secret && !active.loading && !active.failed && !paused
+                && media == null;
+        boolean live = pageReady && layer.available();
+        // The permission drawer masks the guest. Rust still needs its URL
+        // for the store ID check. Keep the page and document handles zero
+        // while masked, so assistant and autofill cannot access the guest.
+        String url = pageReady && (live || kind == NativeBridge.COMMAND) ? active.web.getUrl() : "";
         String data = bridge.exchange(
                 kind, raw, ticket, url == null ? "" : url, live ? active.id : 0, live ? active.document : 0);
         if (data == null || data.equals("[]"))
@@ -376,6 +382,7 @@ public final class BrowserActivity extends ComponentActivity {
                     tab.failed = false;
                     if (!tab.secret)
                         tab.extensions.visiting(tab.web, url, extensionScripts);
+                    tab.siteView(url);
                     tab.web.loadUrl(url);
                 }
                 break;
@@ -396,12 +403,10 @@ public final class BrowserActivity extends ComponentActivity {
                     return;
                 switch (command.getString("action")) {
                     case "back":
-                        if (tab.web.canGoBack())
-                            tab.web.goBack();
+                        tab.traverse(-1);
                         break;
                     case "forward":
-                        if (tab.web.canGoForward())
-                            tab.web.goForward();
+                        tab.traverse(1);
                         break;
                     case "reload":
                         tab.failed = false;
@@ -541,7 +546,7 @@ public final class BrowserActivity extends ComponentActivity {
         final boolean secret;
         final WebView web;
         final ExtensionScripts extensions = new ExtensionScripts(extensionStorage);
-        boolean failed, loading = true, posted;
+        boolean failed, loading = true, posted, storeView;
         long document;
         volatile String location = "";
 
@@ -606,6 +611,43 @@ public final class BrowserActivity extends ComponentActivity {
             });
         }
 
+        // Request the desktop catalog only on the public store origin. Its
+        // phone home/search pages otherwise redirect to /unsupported.
+        // Keep the actual WebView engine version and identify Vela.
+        void siteView(String url) {
+            if (secret)
+                return;
+            // Consent can return via POST. That return isn't guaranteed to
+            // trigger shouldOverrideUrlLoading before the catalog request.
+            if (storeView && url.startsWith("https://consent.google.com/")) {
+                String next = Uri.parse(url).getQueryParameter("continue");
+                if (next != null && next.startsWith("https://chromewebstore.google.com/"))
+                    return;
+            }
+            boolean catalog = url.startsWith("https://chromewebstore.google.com/");
+            if (storeView == catalog)
+                return;
+            storeView = catalog;
+            WebSettings settings = web.getSettings();
+            String desktop = null;
+            if (catalog) {
+                String engine =
+                        settings.getUserAgentString().replaceFirst("\\(Linux;[^)]*\\)", "(Linux; WebView)");
+                desktop = engine.replace(" Mobile Safari/", " Safari/") + " Vela/" + BuildConfig.VERSION_NAME;
+            }
+            settings.setUserAgentString(desktop);
+        }
+
+        void traverse(int offset) {
+            if (!web.canGoBackOrForward(offset))
+                return;
+            WebBackForwardList list = web.copyBackForwardList();
+            WebHistoryItem item = list.getItemAtIndex(list.getCurrentIndex() + offset);
+            if (item != null && item.getUrl() != null)
+                siteView(item.getUrl());
+            web.goBackOrForward(offset);
+        }
+
         void state(boolean finished) {
             if (finishing || tabs.get(id) != this)
                 return;
@@ -654,6 +696,7 @@ public final class BrowserActivity extends ComponentActivity {
                 return false;
             String url = request.getUrl().toString();
             if (bridge.allowed(url)) {
+                tab.siteView(url);
                 if (!tab.secret)
                     tab.extensions.visiting(view, url, extensionScripts);
                 return false;

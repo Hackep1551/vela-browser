@@ -1,5 +1,6 @@
 import { $, esc, icon, btn } from './kit.js';
 import { privateMode, state as s } from './model.js';
+import { createStore, storefront } from './store.js';
 import example from './reading/manifest.json';
 import css from './reading/article.css';
 
@@ -7,6 +8,7 @@ const key = 'vela-pinned.v1';
 const safeId = (s) => typeof s === 'string' && /^[a-p]{32}$/.test(s);
 const state = {
   entries: [],
+  loaded: false,
   pins: [],
   busy: false,
   error: '',
@@ -15,6 +17,7 @@ const state = {
   remove: '',
   isolated: true,
   status: '',
+  checkingStore: false,
 };
 const descriptions = {
   activeTab: 'Доступ к открытой вкладке по действию пользователя',
@@ -24,6 +27,8 @@ const descriptions = {
   storage: 'Локальное хранилище расширения',
   cookies: 'Чтение и изменение cookie',
   scripting: 'Выполнение сценариев на разрешённых сайтах',
+  alarms: 'Запуск действий по расписанию',
+  fontSettings: 'Настройки шрифтов',
   webRequest: 'Наблюдение за сетевыми запросами',
   downloads: 'Управление загрузками',
   declarativeNetRequest: 'Фильтрация сетевых запросов',
@@ -53,7 +58,7 @@ export function pinnedActions() {
 
 function heading(info) {
   return `<div class="extension-head"><div class="extension-logo">${logo(info)}</div><div>
-    <bdi>${esc(info.name)}</bdi><small>${info.version ? 'Версия ' + esc(info.version) : 'WebView2'}${info.authorship ? ' · Подписан CRX3' : ''}</small>
+    <bdi>${esc(info.name)}</bdi><small>${info.version ? 'Версия ' + esc(info.version) : 'WebView2'}${info.webStore ? ' · Chrome Web Store' : info.authorship ? ' · Подписан CRX3' : ''}</small>
     </div></div>`;
 }
 
@@ -91,7 +96,7 @@ function preview(info) {
     ${rights(info)}
     ${s.android && (info.popup || info.options) ? '<p>Окна расширений открываются без сети и доступа к вкладкам. Доступны только файлы пакета.</p>' : ''}
     <p class="extension-caution">${icon(state.demo ? 'BookOpenText' : info.authorship ? 'ShieldCheck' : 'TriangleAlert', 17)}
-    <span>${state.demo ? 'Пример встроен в Vela.' : info.authorship ? 'Подпись пакета верна. Убедитесь, что доверяете автору.' : 'У пакета нет проверенной подписи. Устанавливайте только из доверенного источника.'} В приватных вкладках доступ закрыт.</span></p>
+    <span>${state.demo ? 'Пример встроен в Vela.' : info.webStore ? 'Подписи Chrome Web Store и разработчика проверены. Убедитесь, что доверяете автору.' : info.authorship ? 'Подпись пакета верна. Убедитесь, что доверяете автору.' : 'У пакета нет проверенной подписи. Устанавливайте только из доверенного источника.'} В приватных вкладках доступ закрыт.</span></p>
     <div class="extension-choices"><button class="second" data-do="extCancel">Отмена</button><button class="primary" data-do="extConfirm:${info.id}">Добавить</button></div>
   </section>`;
 }
@@ -129,18 +134,17 @@ export function extensionsPanel() {
   if (privateMode()) return '<p class="notice">Расширения отключены в приватных вкладках.</p>';
   const alert = state.error ? `<p class="extension-warning" role="alert">${esc(state.error)}</p>` : '';
   if (state.busy)
-    return `<div class="extensions-box"><p role="status">${esc(state.status || 'Загрузка…')}</p><progress aria-label="Обработка"></progress></div>`;
+    return `<div class="extensions-box"><p role="status">${esc(state.status || 'Загрузка…')}</p><progress aria-label="Обработка"></progress>${state.checkingStore ? '<button class="second" data-do="extStoreStop">Отмена</button>' : ''}</div>`;
   if (state.preview) return `<div class="extensions-box">${alert}${preview(state.preview)}</div>`;
   return `<div class="extensions-box">
+    ${alert}
+    ${storefront()}
     <div class="extension-install">
-      <div class="extension-caption">${icon('Puzzle', 17)} Manifest V3</div>
-      <p>${s.windows ? 'Локальные расширения Chrome через WebView2. Поддержка отдельных API зависит от движка.' : s.android ? 'Стили, скрипты страниц, автономные окна и статические фильтры block и allow. Без фоновых процессов Chrome.' : 'Поддерживаются стили и скрипты сайтов без фоновых процессов, окон и дополнительных разрешений Chrome.'}</p>
-      <button class="primary" data-do="extFile">${icon('FileArchive', 16)} Выбрать ZIP или CRX3</button>
+      <button class="second" data-do="extFile">${icon('FileArchive', 16)} Выбрать ZIP или CRX3</button>
       ${s.android ? '' : `<button class="second" data-do="extFolder">${icon('FolderOpen', 16)} Выбрать папку</button>`}
       <input hidden type="file" id="ext-package" accept=".zip,.crx,application/zip,application/x-chrome-extension">
       <input hidden type="file" id="ext-folder" webkitdirectory multiple>
     </div>
-    ${alert}
     <div class="extension-title"><h3>Установленные · ${state.entries.length}</h3>${btn('extRefresh', 'RotateCw', 'Обновить список', '', 15)}</div>
     ${
       state.entries.length
@@ -149,31 +153,77 @@ export function extensionsPanel() {
       ${icon('BookOpenText', 21)} <span>Попробовать «Чтение»<small>Пример расширения для статей</small></span>${icon('ChevronRight', 15)}
     </button>`
     }
+    <p class="extension-note">${s.windows ? 'Поддержка функций расширений Manifest V3 зависит от версии WebView2.' : s.android ? 'На Android работают стили, скрипты страниц, окна без доступа к сети и простые фильтры. Фоновые процессы Chrome пока недоступны.' : 'На этой платформе работают стили и скрипты страниц без фоновых процессов, окон и дополнительных разрешений Chrome.'}</p>
     <p class="extension-note">В приватных вкладках расширения выключены. После изменений перезагрузите открытые сайты.</p>
   </div>`;
 }
 
-export function createExtensions({ api, send }) {
+export function createExtensions({ api, send, open, schedule }) {
   let serial = 0;
   const waiting = new Map();
   function rpc(op, fields = {}) {
     return new Promise((resolve, reject) => {
       const call = ++serial;
-      const timer = setTimeout(() => {
-        waiting.delete(call);
-        reject(new Error('Нет ответа от менеджера расширений. Попробуйте ещё раз.'));
-      }, 30000);
-      waiting.set(call, { resolve, reject, timer });
+      const timer = setTimeout(
+        () => {
+          waiting.delete(call);
+          reject(new Error('Нет ответа от менеджера расширений. Попробуйте ещё раз.'));
+        },
+        op === 'store' ? 55000 : 30000
+      );
+      waiting.set(call, { op, resolve, reject, timer });
       send('extensions', { call, request: { op, ...fields } });
     });
   }
+  function discard() {
+    for (const [call, item] of waiting) {
+      if (!['store', 'inspect'].includes(item.op)) continue;
+      clearTimeout(item.timer);
+      waiting.delete(call);
+      item.reject(new DOMException('Действие отменено.', 'AbortError'));
+    }
+    rpc('cancel').catch(() => {});
+  }
+  function validate(info) {
+    if (!safeId(info?.id)) throw new Error('Не удалось проверить расширение.');
+    if (s.android && !state.isolated && info.javascript && info.permissions.includes('storage'))
+      throw new Error(
+        'Для общих настроек окна и скриптов нужен Android System WebView с изолированными средами. Обновите WebView и повторите попытку.'
+      );
+  }
+  function install(id) {
+    if (!state.preview || state.preview.id !== id || state.busy || privateMode()) return;
+    if (state.preview.webStore && !store.valid()) {
+      store.cancel();
+      return;
+    }
+    state.preview = null;
+    task('Добавляем расширение…', async () => {
+      await load(await rpc('install', { id }));
+      api.toast('Расширение добавлено. Перезагрузите открытые сайты.');
+    });
+  }
+  const store = createStore({
+    api,
+    open,
+    state,
+    schedule,
+    load,
+    task,
+    rpc,
+    discard,
+    validate,
+    install,
+    descriptions,
+  });
   function handle(msg) {
+    if (msg.kind === 'aiSuspended' && (store.checking() || state.preview?.webStore)) store.cancel();
     if (msg.kind !== 'extensions') return false;
     const item = waiting.get(msg.call);
     if (item) {
       waiting.delete(msg.call);
       clearTimeout(item.timer);
-      if (msg.error) item.reject(new Error(msg.error));
+      if (msg.error) item.reject(Object.assign(new Error(msg.error), { retryable: msg.retryable === true }));
       else item.resolve(msg.data);
     }
     return true;
@@ -183,9 +233,11 @@ export function createExtensions({ api, send }) {
     if (active()) api.refreshPanel();
     const bar = $('.pinned-actions');
     if (bar) bar.innerHTML = pinnedActions();
+    schedule();
   }
   async function load(data) {
     const rows = Array.isArray(data) ? data : await rpc('list');
+    state.loaded = true;
     state.entries = rows.filter((item) => safeId(item.id) && item.info);
     state.pins = state.pins.filter((id) => state.entries.some((row) => row.id === id));
   }
@@ -199,6 +251,7 @@ export function createExtensions({ api, send }) {
     try {
       await fn();
     } catch (e) {
+      if (e.name === 'AbortError') return;
       state.error = e.message || 'Не удалось выполнить действие.';
       if (!active() && !privateMode()) api.toast(state.error);
     } finally {
@@ -240,14 +293,10 @@ export function createExtensions({ api, send }) {
           await rpc('cancel');
           return;
         }
-        if (s.android && !state.isolated && preview.javascript && preview.permissions.includes('storage')) {
-          throw new Error(
-            'Для общих настроек окна и скриптов нужен Android System WebView с изолированными средами. Обновите WebView и повторите попытку.'
-          );
-        }
+        validate(preview);
         state.preview = preview;
       } catch (err) {
-        await rpc('cancel').catch(() => {});
+        if (err.name !== 'AbortError') discard();
         throw err;
       }
     });
@@ -265,13 +314,18 @@ export function createExtensions({ api, send }) {
         api.toast('Расширения выключены в приватных вкладках');
         return true;
       }
+      if (state.preview?.webStore || store.checking()) store.showDetails();
       api.showPanel('extensions');
       if (!state.preview) task('Загружаем расширения…', () => load());
       return true;
     }
     if (!/^ext[A-Z]/.test(name)) return false;
-    if (privateMode() || state.busy) return true;
     const id = raw?.split(':')[1] || '';
+    if (name.startsWith('extStore')) {
+      store.command(name, id);
+      return true;
+    }
+    if (privateMode() || state.busy) return true;
     const item = state.entries.find((row) => row.id === id);
     if (!active() && name !== 'extOpen') return true;
     if (name === 'extFile' || name === 'extFolder') {
@@ -283,16 +337,14 @@ export function createExtensions({ api, send }) {
         true
       );
     } else if (name === 'extCancel') {
-      state.preview = null;
-      task('Отменяем…', async () => {
-        await rpc('cancel');
-      });
+      if (state.preview?.webStore) store.cancel();
+      else {
+        state.preview = null;
+        discard();
+      }
+      render();
     } else if (name === 'extConfirm' && id === state.preview?.id) {
-      state.preview = null;
-      task('Добавляем расширение…', async () => {
-        await load(await rpc('install', { id }));
-        api.toast('Расширение добавлено. Перезагрузите открытые сайты.');
-      });
+      install(id);
     } else if (name === 'extRefresh') {
       task('Обновляем список…', () => load());
     } else if (name === 'extKeep') {
@@ -339,12 +391,18 @@ export function createExtensions({ api, send }) {
     } catch {}
     if (state.pins.length && s.windows && !privateMode()) task('Загружаем расширения…', () => load());
   }
+  function sync() {
+    if (!active() && store.inDrawer() && (state.preview?.webStore || store.checking())) store.cancel();
+    store.sync();
+  }
   $('#drawer').addEventListener('close', () => {
     state.remove = '';
-    if (state.preview && !state.busy) {
+    if (active()) return;
+    if (store.inDrawer()) store.cancel();
+    if (state.preview && !state.preview.webStore && !state.busy) {
       state.preview = null;
-      rpc('cancel').catch(() => {});
+      discard();
     }
   });
-  return { handle, command, init };
+  return { handle, command, init, sync };
 }

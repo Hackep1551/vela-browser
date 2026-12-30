@@ -223,6 +223,7 @@ export function createBrowser(api) {
     ai.sync();
     updates.sync();
     wallet.sync();
+    extensions.sync();
     phone?.sync();
     const shown = live && !preview && !s.mobile && !t.error && !ai.covers();
     const layout = shown
@@ -558,10 +559,10 @@ export function createBrowser(api) {
       if (drawer.open && drawer.dataset.page === 'help') api.refreshPanel();
     },
   });
-  const extensions = createExtensions({ api, send });
+  const extensions = createExtensions({ api, send, open: openTab, schedule });
   const wallet = createWallet({ send, schedule, api, saveProfile });
   window.__vela = (msg) => {
-    if (wallet.handle(msg) || ai.handle(msg) || extensions.handle(msg)) return;
+    if (extensions.handle(msg) || wallet.handle(msg) || ai.handle(msg)) return;
     const t = lookup(msg.id);
     switch (msg.kind) {
       case 'closing':

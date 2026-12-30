@@ -3,7 +3,13 @@
 (function (id, manifest, translations, resources, rules, attachStorage) {
   'use strict';
   const { protocol, hostname, pathname, search, href } = location;
-  if (!['https:', 'http:'].includes(protocol) || hostname === 'vela.browser') return;
+  if (
+    !['https:', 'http:'].includes(protocol) ||
+    hostname === 'vela.browser' ||
+    hostname === 'chromewebstore.google.com' ||
+    (hostname === 'chrome.google.com' && pathname.startsWith('/webstore'))
+  )
+    return;
   const glob = (pattern, text) => {
     let i = 0,
       j = 0,

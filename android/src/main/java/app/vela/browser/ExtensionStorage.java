@@ -30,6 +30,9 @@ final class ExtensionStorage {
     private static final String PORT = "__velaExtensionLocal";
     private static final int MAX_BYTES = 512 * 1024;
     private static final int MAX_KEYS = 1024;
+    private static final int SYNC_BYTES = 102_400;
+    private static final int SYNC_ITEM_BYTES = 8192;
+    private static final int SYNC_KEYS = 512;
     private final SharedPreferences disk;
     private final Set<Client> clients = new HashSet<>();
 
@@ -41,7 +44,26 @@ final class ExtensionStorage {
         for (Client client : new ArrayList<>(clients))
             if (client.id.equals(id))
                 client.close();
-        disk.edit().remove(id).apply();
+        disk.edit().remove(id).remove(syncKey(id)).apply();
+    }
+
+    // Local records from older Vela versions keep their original keys.
+    // Host-issued extension IDs never contain dots. There is no cloud account.
+    private static String syncKey(String id) {
+        return id + ".sync";
+    }
+
+    private static void checkSyncQuota(Map<String, String> entries) throws IOException {
+        if (entries.size() > SYNC_KEYS)
+            throw new IOException();
+        int total = 0;
+        for (Map.Entry<String, String> entry : entries.entrySet()) {
+            int size = entry.getKey().getBytes(StandardCharsets.UTF_8).length
+                    + entry.getValue().getBytes(StandardCharsets.UTF_8).length;
+            total += size;
+            if (size > SYNC_ITEM_BYTES || total > SYNC_BYTES)
+                throw new IOException();
+        }
     }
 
     // The wire format is a flat array of strings. Values are opaque JSON
@@ -80,8 +102,12 @@ final class ExtensionStorage {
                 client.proxies.remove(client.proxies.iterator().next());
             return ok;
         }
+        boolean sync = action.startsWith("sync.");
+        if (sync)
+            action = action.substring("sync.".length());
+        String record = sync ? syncKey(client.id) : client.id;
         Map<String, String> old = new LinkedHashMap<>();
-        String saved = disk.getString(client.id, null);
+        String saved = disk.getString(record, null);
         if (saved != null) {
             ArrayList<String> fields =
                     read(new String(Base64.decode(saved, Base64.NO_WRAP), StandardCharsets.UTF_8));
@@ -107,11 +133,13 @@ final class ExtensionStorage {
         }
         if (old.equals(next))
             return ok;
+        if (sync)
+            checkSyncQuota(next);
         byte[] bytes = flatten(next, new JSONArray()).toString().getBytes(StandardCharsets.UTF_8);
         if (next.size() > MAX_KEYS || bytes.length > MAX_BYTES)
             throw new IOException();
-        disk.edit().putString(client.id, Base64.encodeToString(bytes, Base64.NO_WRAP)).apply();
-        JSONArray diff = new JSONArray().put("").put("change");
+        disk.edit().putString(record, Base64.encodeToString(bytes, Base64.NO_WRAP)).apply();
+        JSONArray diff = new JSONArray().put("").put(sync ? "sync.change" : "change");
         Set<String> keys = new HashSet<>(old.keySet());
         keys.addAll(next.keySet());
         for (String key : keys)

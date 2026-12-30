@@ -48,13 +48,18 @@ async function check(
         addr().slice(0, 110)
     );
   };
-  const checked = async (step) => {
+  const checked = async (step, waitForResult = 0) => {
+    const until = Date.now() + waitForResult;
     await Promise.resolve(); // send after the shell's queued geometry update
-    const ok = new Promise((resolve) =>
-      window.addEventListener('vela-check', (event) => resolve(event.detail), { once: true })
-    );
-    send(step);
-    assert(await Promise.race([ok, pause(linux ? 14000 : 3500).then(() => false)]), 'failed ' + step);
+    do {
+      const ok = new Promise((resolve) =>
+        window.addEventListener('vela-check', (event) => resolve(event.detail), { once: true })
+      );
+      send(step);
+      if (await Promise.race([ok, pause(linux ? 14000 : 3500).then(() => false)])) return;
+      if (Date.now() >= until) throw Error('failed ' + step);
+      await pause(100);
+    } while (true);
   };
   const enter = (url, sel = '#urlbar') => {
     const input = $(sel);

@@ -529,7 +529,21 @@ impl Browser {
                     ) {
                         self.extension_panel = None;
                     }
-                    let effect = self.extensions.request(call, *request, &self.tx);
+                    let at = match &*request {
+                        crate::extensions::Request::Store { .. }
+                        | crate::extensions::Request::Install { .. } => self
+                            .placement
+                            .id
+                            .and_then(|id| self.guests.get(&id))
+                            .and_then(|g| g.view.url().ok()),
+                        _ => None,
+                    };
+                    let effect = self.extensions.request(
+                        call,
+                        *request,
+                        &self.tx,
+                        at.as_deref().unwrap_or_default(),
+                    );
                     self.extension_effect(effect)
                 }
             }

@@ -60,7 +60,7 @@ async function extensionCheck({
     source['worker.js'] =
       "chrome.runtime.onMessage.addListener((data, sender, respond)=>{chrome.storage.local.set({probe:data},()=>chrome.storage.local.get('probe',v=>respond(v.probe)));return true});";
     source['fixture.js'] =
-      "chrome.runtime.sendMessage('installed',v=>{document.documentElement.dataset.velaExample=v});";
+      "document.documentElement.dataset.velaInjected='yes';chrome.runtime.sendMessage('installed',v=>{document.documentElement.dataset.velaExample=v});";
   }
   const transfer = new DataTransfer();
   for (const [name, text] of Object.entries(source)) transfer.items.add(new File([text], name));
@@ -84,15 +84,19 @@ async function extensionCheck({
     assert(btn('extOpen:' + id), 'pin extension');
     click('extOpen:' + id);
     await idle('.extension-entry', 'show popup');
-    await pause(850);
-    await checked('extension-window');
+    await checked('extension-window', 3500);
     send('popup uses extension context without IPC');
   }
   await dismiss();
   enter(base + '/first');
   await complete('Vela First');
-  await pause(250);
-  await checked('extension-enabled');
+  const running = async () => {
+    // WebView2 starts a service worker asynchronously. Test the injected
+    // code and the actual worker reply separately, without reloading.
+    if (windows) await checked('extension-injected', 3500);
+    await checked('extension-enabled', 3500);
+  };
+  await running();
   enter(base + '/third');
   await complete('Vela Third');
   await pause(250);
@@ -125,8 +129,7 @@ async function extensionCheck({
   await dismiss();
   enter(base + '/first');
   await complete('Vela First');
-  await pause(220);
-  await checked('extension-enabled');
+  await running();
   await panel();
   click('extRemove:' + id);
   click('extDelete:' + id);

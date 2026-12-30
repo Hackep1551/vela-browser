@@ -288,6 +288,16 @@ impl Policy {
         resource: &str,
         method: &str,
     ) -> bool {
+        // Installed filters must not interfere with browsing the store or
+        // the subresources it loads. Downloads are made by the Rust client.
+        if [host, origin].iter().any(|v| {
+            matches!(
+                v.trim_end_matches('.'),
+                "chromewebstore.google.com" | "chrome.google.com" | "vela.browser"
+            )
+        }) {
+            return false;
+        }
         self.urls
             .matches(url.as_bytes())
             .into_iter()
@@ -368,6 +378,36 @@ mod tests {
             "image"
         ));
     }
+    #[test]
+    fn even_broad_filters_cannot_block_store_browsing() {
+        let policy =
+            parse(json!([{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"*"}}]))
+                .unwrap();
+        for site in ["chromewebstore.google.com", "chrome.google.com"] {
+            assert!(!policy.blocks(
+                &format!("https://{site}/detail/x"),
+                site,
+                "",
+                "sub_frame",
+                "get"
+            ));
+            assert!(!policy.blocks(
+                "https://assets.example.org/site.js",
+                "assets.example.org",
+                site,
+                "script",
+                "get"
+            ));
+        }
+        assert!(policy.blocks(
+            "https://assets.example.org/site.js",
+            "assets.example.org",
+            "www.example.org",
+            "script",
+            "get"
+        ));
+    }
+
     #[test]
     fn does_not_silently_discard_rule_constraints() {
         for rule in [

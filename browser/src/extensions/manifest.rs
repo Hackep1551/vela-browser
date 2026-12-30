@@ -24,6 +24,8 @@ pub struct Details {
     pub version: String,
     pub summary: String,
     pub authorship: bool,
+    #[serde(default)]
+    pub web_store: bool,
     pub permissions: Vec<String>,
     pub sites: Vec<String>,
     pub optional: Vec<String>,
@@ -135,7 +137,7 @@ fn list(value: &Value, key: &str) -> Result<BTreeSet<String>, Error> {
         .collect()
 }
 
-fn chrome_id(bytes: &[u8]) -> String {
+pub(super) fn chrome_id(bytes: &[u8]) -> String {
     bytes
         .iter()
         .take(16)
@@ -332,8 +334,12 @@ pub fn parse(bundle: &mut Bundle, native: bool) -> Result<Parsed, Error> {
         if network_rules > 0 && !permissions.contains("declarativeNetRequest") {
             return Err(INVALID);
         }
-        if background
-            || (panel && !local_panel)
+        if background {
+            return Err(
+                "Расширению нужен фоновый процесс Chrome. Сейчас такие расширения работают только в Vela для Windows.",
+            );
+        }
+        if (panel && !local_panel)
             || (rules.is_empty() && !local_panel && network_rules == 0)
             || !supported
             || !optional.is_empty()
@@ -403,6 +409,7 @@ pub fn parse(bundle: &mut Bundle, native: bool) -> Result<Parsed, Error> {
             .take(180)
             .collect(),
         authorship: bundle.signer.is_some(),
+        web_store: false,
         permissions: permissions.into_iter().collect(),
         sites: sites.into_iter().collect(),
         optional: optional.into_iter().collect(),
@@ -439,6 +446,27 @@ pub fn parse(bundle: &mut Bundle, native: bool) -> Result<Parsed, Error> {
         }
         Some(output)
     };
+    // The browser owns the install controls. Keep declarative content scripts
+    // out of store pages, even when a package requests all URLs.
+    if native && let Some(rules) = m["content_scripts"].as_array_mut() {
+        for rule in rules {
+            let exclusions = rule
+                .as_object_mut()
+                .ok_or(INVALID)?
+                .entry("exclude_matches")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or(INVALID)?;
+            for site in [
+                "*://chromewebstore.google.com/*",
+                "*://chrome.google.com/webstore*",
+            ] {
+                if !exclusions.iter().any(|v| v == site) {
+                    exclusions.push(json!(site));
+                }
+            }
+        }
+    }
     bundle.files.insert(
         "manifest.json".into(),
         serde_json::to_vec(&m).map_err(|_| INVALID)?,
@@ -478,7 +506,7 @@ mod tests {
     #[test]
     fn native_previews_privileges_and_rejects_local_identity_claims() {
         let mut package = bundle(
-            json!({"key":"not verified","update_url":"https://example.org/",
+            json!({"key":"not verified","update_url":"https://example.org/","webStore":true,
             "permissions":["tabs"],"host_permissions":["https://example.com/*"],
             "action":{"default_popup":"popup.html"},"optional_permissions":["cookies"]}),
         );
@@ -492,6 +520,14 @@ mod tests {
         let stored: Value = serde_json::from_slice(&package.files["manifest.json"]).unwrap();
         assert!(stored.get("key").is_none());
         assert!(stored.get("update_url").is_none());
+        assert!(!data.details.web_store);
+        assert_eq!(
+            stored["content_scripts"][0]["exclude_matches"],
+            json!([
+                "*://chromewebstore.google.com/*",
+                "*://chrome.google.com/webstore*"
+            ])
+        );
     }
 
     #[test]

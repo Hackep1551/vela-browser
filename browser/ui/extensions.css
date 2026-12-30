@@ -28,7 +28,6 @@
   margin: 0;
   color: var(--muted);
 }
-.extension-install,
 .extension-preview,
 .extension-entry {
   display: grid;
@@ -51,6 +50,10 @@
   font-size: 13px;
   display: inline-flex;
   min-height: 38px;
+  gap: 8px;
+}
+.extension-install {
+  display: grid;
   gap: 8px;
 }
 .extension-install input[hidden] {
@@ -143,6 +146,8 @@
   border-radius: 12px;
 }
 .extension-switch {
+  position: relative;
+  justify-content: flex-start;
   height: 22px;
   width: 38px;
   flex: none;
@@ -222,6 +227,11 @@
 .android .extension-switch {
   outline-offset: 4px;
 }
+.android .extension-switch::before {
+  content: '';
+  position: absolute;
+  inset: -11px -4px;
+}
 .android .extension-commands .tool {
   width: 40px;
   height: 40px;
@@ -242,4 +252,191 @@
   .extras .extension-tool {
     display: none;
   }
+}
+
+.extension-storefront {
+  display: grid;
+  gap: 12px;
+  background: linear-gradient(130deg, var(--selected), transparent 95%), var(--surface);
+  border: 1px solid var(--stroke);
+  border-radius: 16px;
+  padding: 14px;
+  margin-bottom: 10px;
+}
+.extension-quick {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+  font-weight: 520;
+}
+.extension-quick input {
+  width: 17px;
+  height: 17px;
+  margin: 1px 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+.extension-quick small {
+  display: block;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 410;
+  color: var(--muted);
+  margin-top: 3px;
+}
+#store-offer:not([hidden]) {
+  position: absolute;
+  top: calc(var(--tabs) + var(--bar));
+  inset-inline: 0;
+  z-index: 6;
+  font-size: 13px;
+  padding: 7px 14px;
+  background: var(--overlay);
+  box-shadow: inset 0 -1px 0 var(--stroke);
+}
+.store-strip {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  max-width: 780px;
+  margin: auto;
+}
+.store-title,
+.store-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.store-title {
+  font-weight: 570;
+}
+.store-title bdi {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.store-title svg {
+  color: var(--accent);
+  flex: none;
+}
+.store-strip > button {
+  min-height: 34px;
+  font-size: 13px;
+  font-weight: 570;
+  border-radius: 11px;
+  padding: 7px 14px;
+  white-space: nowrap;
+}
+.store-strip > button:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+.store-line {
+  grid-column: 1/-1;
+  justify-content: space-between;
+  padding: 0 0 2px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.store-grants {
+  max-height: clamp(40px, 14vh, 104px);
+  scrollbar-width: thin;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.store-more {
+  color: var(--accent);
+  font-weight: 550;
+  min-height: 27px;
+  padding: 4px 7px;
+  flex: none;
+}
+.store-visible #release-offer:not([hidden]) {
+  display: none;
+}
+.store-visible #web,
+.store-visible #assistant {
+  top: calc(var(--tabs) + var(--bar) + var(--store-height, 48px));
+}
+.store-visible .load-line {
+  top: calc(var(--tabs) + var(--bar) + var(--store-height, 48px) - 2px);
+  z-index: 7;
+}
+.android .store-strip > button {
+  min-height: 40px;
+}
+.android .store-more {
+  min-height: 36px;
+}
+@media (max-width: 500px) {
+  #store-offer:not([hidden]) {
+    padding: 6px 10px;
+  }
+  .store-strip {
+    column-gap: 7px;
+  }
+  .store-title {
+    gap: 6px;
+    font-size: 12px;
+  }
+  .store-strip > button {
+    font-size: 12px;
+    padding-inline: 10px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.quiet) .store-strip {
+    animation: release-in 0.2s var(--ease) both;
+  }
+}
+
+.extension-find {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 9px;
+  background: var(--inset);
+  border: 1px solid var(--stroke);
+  border-radius: 12px;
+  color: var(--muted);
+  min-height: 39px;
+}
+.extension-find svg {
+  flex: none;
+}
+.extension-find:focus-within {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.extension-find #ext-search {
+  color: var(--ink);
+  outline: 0;
+  padding: 6px 0;
+  background: transparent;
+  border: 0;
+  font-size: 14px;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+}
+.extension-find #ext-search::placeholder {
+  color: var(--muted);
+}
+.android .extension-find {
+  min-height: 44px;
+}
+.android .extension-find #ext-search {
+  font-size: 16px;
+}
+.android .extension-quick input {
+  width: 20px;
+  height: 20px;
+}
+.extension-storefront,
+.extension-install {
+  grid-template-columns: minmax(0, 1fr);
 }
