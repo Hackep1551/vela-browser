@@ -2,6 +2,8 @@
 /node_modules/
 /browser/target/
 /browser/ui/vela.html
+/browser/ui/vela-windows.html
+/browser/ui/theme/
 /target/
 /dist/
 /.work/

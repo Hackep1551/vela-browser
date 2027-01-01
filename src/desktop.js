@@ -3,7 +3,7 @@ import { rememberVisit, createRecall } from './recall.js';
 import { createPageTools } from './page-tools.js';
 import { createShield } from './shield.js';
 import { createDevices } from './devices.js';
-import { createSmart } from './smart.js';
+import { createSmart, grouping } from './smart.js';
 import { createPanes } from './panes.js';
 import { createExtensions } from './extensions.js';
 import { createUpdates } from './updates.js';
@@ -11,8 +11,8 @@ import { createAssistant } from './assistant.js';
 import { createWallet } from './wallet.js';
 import { createRoutes } from './privacy.js';
 import { createPhoneUI } from './android.js';
-import { limits } from './transfer.js';
-import { $, esc, clock } from './kit.js';
+import { limits, visitStamp } from './transfer.js';
+import { $, clock } from './kit.js';
 import {
   state as s,
   page,
@@ -31,11 +31,14 @@ import {
   tab,
   newTab,
 } from './model.js';
-import { renderPage, tabImage, syncNativeTools, syncBookmark } from './view.js';
+import { refreshTabGroups, renderPage, updateTab, syncNativeTools, syncBookmark } from './view.js';
 
 const send = (cmd, props = {}) => window.ipc.postMessage(JSON.stringify({ cmd, ...props }));
 const all = () => s.spaces.flatMap((sp) => sp.tabs);
-const lookup = (id) => all().find((t) => t.uid === id);
+function lookup(id) {
+  if (id == null) return;
+  for (const sp of s.spaces) for (const t of sp.tabs) if (t.uid === id) return t;
+}
 const canAdd = (n = 1) => all().filter((t) => !t.empty).length + n <= 128;
 const key = 'vela-browser.v1';
 const list = (items, n) => (Array.isArray(items) ? items.slice(0, n) : []);
@@ -43,8 +46,7 @@ function safeItem(source) {
   const p = realPage(source?.url, source?.title);
   if (!p) return null;
   if (typeof source.name === 'string') p.name = source.name.slice(0, 32);
-  if (Number.isSafeInteger(source.visited) && source.visited > 0 && source.visited <= Date.now() + 86400000)
-    p.visited = source.visited;
+  if (visitStamp(source.visited)) p.visited = source.visited;
   if (typeof source.trail === 'string' && /^[a-z0-9-]{1,42}$/.test(source.trail)) p.trail = source.trail;
   if (typeof source.time === 'string') p.time = source.time.slice(0, 14);
   return p;
@@ -141,7 +143,20 @@ export function createBrowser(api) {
     modal = $('#modal'),
     bar = document.createElement('div');
   bar.className = 'load-line';
-  document.querySelector('#frame').append(bar);
+  const frame = $('#frame');
+  frame.append(bar);
+  // Show the stop button immediately. Avoid a flash and two composited
+  // animations for pages that finish within a fraction of a second.
+  let loadingTab = 0,
+    progressTimer;
+  function progress(id) {
+    if (id === loadingTab) return;
+    loadingTab = id;
+    clearTimeout(progressTimer);
+    bar.classList.toggle('running', !!id);
+    frame.classList.remove('long-load');
+    if (id) progressTimer = setTimeout(() => frame.classList.add('long-load'), 180);
+  }
   let phone,
     sessionReady = false,
     lastFrame = '',
@@ -152,8 +167,9 @@ export function createBrowser(api) {
     storageWarned = false,
     activePreview = false,
     paint = 0,
+    regroup = false,
     unloaded = false;
-  const repaintIds = new Set();
+  const repaintIds = new Map();
   const persist = () => {
     if (!dirty) return;
     dirty = false;
@@ -256,7 +272,7 @@ export function createBrowser(api) {
       open(t, current());
       queueTab(t);
     }
-    bar.classList.toggle('running', live && !!t.loading && !t.error && !preview);
+    progress(live && t.loading && !t.error && !preview ? t.uid : 0);
     ai.sync();
     updates.sync();
     wallet.sync();
@@ -364,8 +380,10 @@ export function createBrowser(api) {
     if (['savePasswords', 'saveCards'].includes(e.target.dataset.pref)) wallet.preferences();
     save();
   });
-  function queueTab(t) {
-    repaintIds.add(t.uid);
+  function queueTab(t, image = true) {
+    if (s.android && t !== active()) return;
+    // A title event must not restart the spinner or decode the same icon.
+    repaintIds.set(t.uid, image || repaintIds.get(t.uid) === true);
     if (!paint)
       paint = requestAnimationFrame(() => {
         paint = 0;
@@ -373,19 +391,15 @@ export function createBrowser(api) {
           setTimeout(() => queueTab(active()), 50);
           return;
         }
-        for (const id of repaintIds) {
-          const item = lookup(id),
-            el = $('.tab[data-id="' + id + '"] .tabselect');
-          if (!item || !el || current(item).id === 'home') continue;
-          const p = current(item),
-            label = (item.priv ? 'Приватно · ' : '') + p.title;
-          el.title = label;
-          el.setAttribute('aria-label', label);
-          el.innerHTML = tabImage(item, p) + '<span dir="auto">' + esc(label) + '</span>';
-          const close = el.nextElementSibling;
-          if (close) {
-            close.title = 'Закрыть вкладку «' + label + '»';
-            close.setAttribute('aria-label', close.title);
+        if (regroup) {
+          regroup = false;
+          refreshTabGroups();
+        } else if (!s.android) {
+          for (const [id, image] of repaintIds) {
+            const item = lookup(id);
+            if (!item || internal(current(item))) continue;
+            const el = $('.tab[data-id="' + id + '"]');
+            if (el) updateTab(el, item, image);
           }
         }
         if (repaintIds.has(active().uid) && webActive()) syncNativeTools();
@@ -396,9 +410,17 @@ export function createBrowser(api) {
     const p = realPage(msg.url, msg.title, !!t.route && s.route?.tor);
     if (!p) return;
     const old = t.stack[1],
-      previous = t.error;
-    if (old && new URL(old.url).origin !== new URL(p.url).origin) t.icon = null;
-    t.stack[1] = p;
+      previous = t.error,
+      loading = t.loading,
+      changed = old?.url !== p.url;
+    let hostChanged = !old;
+    if (old && changed) {
+      const before = new URL(old.url),
+        after = new URL(p.url);
+      hostChanged = before.host !== after.host;
+      if (before.origin !== after.origin) t.icon = null;
+    }
+    if (changed || old.title !== p.title) t.stack[1] = p;
     t.loading = !!msg.loading;
     t.error = msg.error || null;
     t.back = !!msg.back;
@@ -408,6 +430,9 @@ export function createBrowser(api) {
       schedule();
       return;
     }
+    // A background redirect may move a tab between groups. Redrawing the
+    // entire window here would overwrite an address the user is still typing.
+    if (hostChanged && !s.android && !t.priv && grouping() && space().tabs.includes(t)) regroup = true;
     if (msg.finished) smart.visit(t);
     if (!t.priv) {
       if (transientPage(p)) {
@@ -424,14 +449,9 @@ export function createBrowser(api) {
         save();
       } else if (s.settings.restoreSession && old?.url !== p.url) save();
     }
-    if (
-      t === active() &&
-      t.idx === 1 &&
-      (previous !== t.error || !old || new URL(old.url).hostname !== new URL(p.url).hostname) &&
-      !activePreview
-    )
+    if (t === active() && t.idx === 1 && (previous !== t.error || hostChanged) && !activePreview)
       renderPage();
-    queueTab(t);
+    queueTab(t, changed || loading !== t.loading || previous !== t.error);
     schedule();
   }
   function navigate(p) {
@@ -482,7 +502,7 @@ export function createBrowser(api) {
     t.idx = 1;
     t.stack[1] = next;
     open(t, next);
-    api.render();
+    api.render('navigate');
   }
   function navigation(action) {
     const t = active();
@@ -709,7 +729,7 @@ export function createBrowser(api) {
     return active().uid;
   }
   const recall = createRecall({ api, canAdd, save });
-  const smart = createSmart({ api, save, send, all, close });
+  const smart = createSmart({ api, send, all, close, queueTab });
   const panes = createPanes({ api, open, send, schedule, canAdd, save });
   const ai = createAssistant({
     send,
@@ -824,7 +844,12 @@ export function createBrowser(api) {
         if (t) state(msg, t);
         break;
       case 'icon':
-        if (t && typeof msg.src === 'string' && /^[A-Za-z0-9+/]{1,87384}={0,2}$/.test(msg.src)) {
+        if (
+          t &&
+          t.icon !== msg.src &&
+          typeof msg.src === 'string' &&
+          /^[A-Za-z0-9+/]{1,87384}={0,2}$/.test(msg.src)
+        ) {
           t.icon = msg.src;
           queueTab(t);
         }

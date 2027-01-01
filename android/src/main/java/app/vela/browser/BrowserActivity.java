@@ -76,6 +76,7 @@ public class BrowserActivity extends ComponentActivity {
     private JSONArray extensionScripts = new JSONArray();
     private final Map<Long, Tab> tabs = new HashMap<>();
     private NativeBridge bridge;
+    private PairNetwork pairNetwork;
     private WebView shell;
     private FrameLayout screen, root;
     private GuestLayer layer, companionLayer;
@@ -148,15 +149,7 @@ public class BrowserActivity extends ComponentActivity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if ("data".equals(request.getUrl().getScheme()))
                     return null;
-                if (request.isForMainFrame() && (ORIGIN + "/").equals(request.getUrl().toString())) {
-                    try {
-                        return new WebResourceResponse("text/html", "UTF-8", 200, "OK",
-                                Collections.singletonMap("Cache-Control", "no-store"),
-                                getAssets().open("vela.html"));
-                    } catch (IOException ignored) {
-                    }
-                }
-                return blocked();
+                return shellResource(request);
             }
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
@@ -179,13 +172,66 @@ public class BrowserActivity extends ComponentActivity {
             return;
         }
         root.addView(shell, match());
-        layer = new GuestLayer(this);
-        layer.setVisibility(View.INVISIBLE);
-        root.addView(layer, match());
-        companionLayer = new GuestLayer(this);
-        companionLayer.setVisibility(View.INVISIBLE);
-        root.addView(companionLayer, match());
+        layer = addGuestLayer();
+        companionLayer = addGuestLayer();
         shell.loadUrl(ORIGIN + "/");
+    }
+
+    private GuestLayer addGuestLayer() {
+        GuestLayer pane = new GuestLayer(this);
+        pane.setOnPanePress(this::focusPane);
+        pane.setVisibility(View.INVISIBLE);
+        root.addView(pane, match());
+        return pane;
+    }
+
+    private void focusPane(GuestLayer pressed) {
+        if (pressed == companionLayer && companion != null && !paused && !finishing)
+            ui("focus", "id", companion.id);
+    }
+
+    private WebResourceResponse shellResource(WebResourceRequest request) {
+        if (!"GET".equals(request.getMethod()))
+            return blocked();
+        String url = request.getUrl().toString();
+        String file;
+        String type;
+        if (request.isForMainFrame()) {
+            if (!(ORIGIN + "/").equals(url))
+                return blocked();
+            file = "vela.html";
+            type = "text/html";
+        } else {
+            if (!url.startsWith(ORIGIN + "/theme/"))
+                return blocked();
+            file = url.substring(ORIGIN.length() + 1);
+            switch (file) {
+                case "theme/north.webp":
+                case "theme/dawn.webp":
+                case "theme/orbit.webp":
+                case "theme/north-thumb.webp":
+                case "theme/dawn-thumb.webp":
+                case "theme/orbit-thumb.webp":
+                    type = "image/webp";
+                    break;
+                case "theme/inter-latin.woff2":
+                case "theme/inter-cyrillic.woff2":
+                case "theme/manrope-latin.woff2":
+                case "theme/manrope-cyrillic.woff2":
+                case "theme/onest-latin.woff2":
+                case "theme/onest-cyrillic.woff2":
+                    type = "font/woff2";
+                    break;
+                default:
+                    return blocked();
+            }
+        }
+        try {
+            return new WebResourceResponse(type, request.isForMainFrame() ? "UTF-8" : null, 200, "OK",
+                    Collections.singletonMap("Cache-Control", "no-store"), getAssets().open(file));
+        } catch (IOException ignored) {
+            return blocked();
+        }
     }
 
     private void configureInsets() {
@@ -304,9 +350,23 @@ public class BrowserActivity extends ComponentActivity {
         }
     }
 
+    private void watchPairNetwork(boolean enabled) {
+        if (!enabled || paused || protectedWindow || pagePrivate || finishing) {
+            if (pairNetwork != null)
+                pairNetwork.close();
+            pairNetwork = null;
+        } else if (pairNetwork == null) {
+            pairNetwork = PairNetwork.watch(this, () -> exchange(NativeBridge.NETWORK_READY, "", 0));
+        }
+    }
+
     private void deliver(JSONObject msg) throws JSONException {
         if (shell == null || finishing)
             return;
+        if ("devices".equals(msg.optString("kind"))) {
+            String stage = msg.optString("stage");
+            watchPairNetwork(msg.optBoolean("paired") && ("offline".equals(stage) || "online".equals(stage)));
+        }
         if ("ready".equals(msg.optString("kind"))) {
             loaded = true;
             msg.put("privateSupported", privateSupported);
@@ -634,8 +694,10 @@ public class BrowserActivity extends ComponentActivity {
         long id = layout.optLong("id");
         Tab next = tabs.get(id);
         pagePrivate = layout.optBoolean("private");
-        if (pagePrivate)
+        if (pagePrivate) {
+            watchPairNetwork(false);
             extensionPanel.close();
+        }
         if (next != null && pagePrivate != next.secret)
             next = null;
         boolean cover = layout.optBoolean("covered");
@@ -806,11 +868,6 @@ public class BrowserActivity extends ComponentActivity {
             web.setWebChromeClient(new Chrome(this));
             web.setDownloadListener(
                     (url, agent, disposition, mime, length) -> confirmDownload(this, url, disposition, mime));
-            web.setOnTouchListener((v,event) -> {
-                if (event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN && this==companion)
-                    ui("focus","id",id);
-                return false;
-            });
             web.setOnLongClickListener(v -> {
                 WebView.HitTestResult hit = web.getHitTestResult();
                 if (hit == null || hit.getExtra() == null
@@ -1230,6 +1287,7 @@ public class BrowserActivity extends ComponentActivity {
     protected void onStop() {
         if (loaded && pickerOwner != shell) {
             paused = true;
+            watchPairNetwork(false);
             exchange(NativeBridge.SUSPEND, "", 0);
         }
         super.onStop();
@@ -1250,6 +1308,7 @@ public class BrowserActivity extends ComponentActivity {
     @Override
     protected void onDestroy() {
         finishing = true;
+        watchPairNetwork(false);
         if (extensionPanel != null)
             extensionPanel.close();
         finishPick(null);

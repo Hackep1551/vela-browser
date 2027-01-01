@@ -27,8 +27,8 @@ import {
   openSet,
   groups,
 } from './model.js';
-import { chromeHTML, renderPage, updateTime, tools } from './view.js';
-import { panel, modal, panels, libraryResults } from './panels.js';
+import { appendTab, chromeHTML, removeTab, renderPage, updateTab, updateTime, tools } from './view.js';
+import { panel, modal, panels, libraryHeader, libraryResults } from './panels.js';
 import {
   openDrawer,
   closeDrawer,
@@ -57,6 +57,8 @@ let desktop,
   dragging;
 const narrow = matchMedia('(max-width: 760px)');
 for (const [id, url] of Object.entries(LIB.assets)) body.style.setProperty('--' + id, 'url("' + url + '")');
+for (const [id, url] of Object.entries(LIB.thumbs))
+  body.style.setProperty('--thumb-' + id, 'url("' + url + '")');
 const topPanel = () => stack[stack.length - 1];
 function toast(msg, undo, action = 'Вернуть', ms = 2900) {
   clearTimeout(snackTimer);
@@ -80,15 +82,33 @@ function sync() {
   body.classList.toggle('route-connecting', s.route?.phase === 'connecting');
   document.title = `Vela · ${themes[s.theme].title} — ${privateMode() ? 'Приватная вкладка' : current().title}`;
 }
-function render(kind = 'page') {
+function render(kind = 'page', removed) {
   dismissSuggest();
   const old = shell.querySelector('.tablist'),
     x = old?.scrollLeft,
     y = old?.scrollTop;
-  const boxes = kind === 'tabs' || kind === 'reorder' ? measureTabs() : null;
+  // Once the strip overflows, all the tabs travel together. Scroll the strip
+  // instead of starting a separate transform on every tab.
+  const scrolling =
+    (kind === 'append' || removed != null) &&
+    old &&
+    (old.scrollWidth > old.clientWidth || old.scrollHeight > old.clientHeight);
+  const boxes =
+    ((kind === 'tabs' || kind === 'append') && !scrolling) || kind === 'reorder' ? measureTabs() : null;
   sync();
-  // Selecting an existing tab leaves the favicon elements and both scroll axes intact.
-  const target = kind === 'select' && $('.tab[data-id="' + active().uid + '"]', shell);
+  // A grouped strip may change its order, count and representative on navigation.
+  // Keep unrelated tabs, favicons and any draft in the address bar intact.
+  const simple = old && !s.settings.smartTabs && !space().together;
+  const backgroundClose = removed != null && kind === 'chrome';
+  let target;
+  if (removed != null && old) {
+    removeTab(old, removed, simple);
+    if (!backgroundClose) target = $('.tab[data-id="' + active().uid + '"]', old);
+  } else if (kind === 'append' && simple) {
+    target = appendTab(old);
+  } else if (simple && (kind === 'select' || kind === 'navigate')) {
+    target = $('.tab[data-id="' + active().uid + '"]', shell);
+  }
   if (target) {
     const prev = $('.tab.selected', shell);
     const ghost = $('.tab-surface', shell);
@@ -96,20 +116,32 @@ function render(kind = 'page') {
       for (const a of ghost.getAnimations()) a.cancel();
       ghost.remove();
     }
-    prev?.classList.remove('selected', 'tracking');
-    if (prev) $('.tabselect', prev)?.setAttribute('aria-pressed', 'false');
-    target.classList.add('selected');
-    $('.tabselect', target).setAttribute('aria-pressed', 'true');
+    prev?.classList.remove('tracking');
+    if (prev !== target) {
+      prev?.classList.remove('selected');
+      if (prev) $('.tabselect', prev)?.setAttribute('aria-pressed', 'false');
+      target.classList.add('selected');
+      $('.tabselect', target).setAttribute('aria-pressed', 'true');
+    }
+    if (kind === 'navigate') updateTab(target, active());
     $('.toolbar', shell).outerHTML = tools();
-  } else shell.innerHTML = chromeHTML();
+  } else if (!backgroundClose) shell.innerHTML = chromeHTML();
   const list = $('.tablist'),
     selected = $('.tab.selected');
-  if (kind !== 'theme') {
+  if (list && list !== old && kind !== 'theme') {
     list.scrollLeft = x || 0;
     list.scrollTop = y || 0;
   }
-  if (!narrow.matches || s.layout === 'top' || s.mobile)
-    selected?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  if (
+    !backgroundClose &&
+    (kind !== 'navigate' || !target) &&
+    (!narrow.matches || s.layout === 'top' || s.mobile)
+  )
+    selected?.scrollIntoView({
+      inline: 'nearest',
+      block: 'nearest',
+      behavior: scrolling && !calm() ? 'smooth' : 'auto',
+    });
   if (boxes) moveTabs(boxes);
   desktop.update();
   if (s.frame && !s.mac && !$('.frame-edges')) {
@@ -202,26 +234,32 @@ function showPanel(type, fromChild = false) {
   }
   stage();
 }
-function updateLibrary(page = 0) {
+function updateLibrary(page = 0, scrollTop = 0) {
   const box = $('#library-results', drawer);
   if (!box || !drawer.open) return;
   const query = $('#library-filter', drawer)?.value || '';
   box.dataset.page = String(page);
   box.innerHTML = libraryResults(box.dataset.kind, query, page);
-  $('.drawbody', drawer).scrollTop = 0;
+  $('.drawbody', drawer).scrollTop = scrollTop;
 }
 function refreshPanel() {
   if (!drawer.open || !topPanel()) return;
   const area = $('.drawbody'),
     pos = area.scrollTop;
-  const filter = $('#library-filter', drawer)?.value || '';
-  const listPage = Number($('#library-results', drawer)?.dataset.page) || 0;
-  drawer.innerHTML = panel(topPanel(), stack.length > 1);
-  if (filter || listPage) {
-    const field = $('#library-filter', drawer);
-    if (field) field.value = filter;
-    updateLibrary(listPage);
+  const list = $('#library-results', drawer);
+  const kind = list?.dataset.kind;
+  if (kind && topPanel() === kind && s[kind].length && $('#library-filter', drawer)) {
+    // Keep the real search field attached while a peer is adding pages. Replacing it
+    // interrupts keyboard input, selection and composition, even with the same value.
+    const header = $('#library-header', drawer);
+    const expanded = $('.past-searches', header)?.open;
+    header.innerHTML = libraryHeader(kind);
+    const recent = $('.past-searches', header);
+    if (recent && expanded) recent.open = true;
+    updateLibrary(Number(list.dataset.page) || 0, pos);
+    return;
   }
+  drawer.innerHTML = panel(topPanel(), stack.length > 1);
   $('.drawbody').scrollTop = pos;
 }
 let modalClosing = false;
@@ -366,7 +404,7 @@ function addTab(priv) {
   }
   dismissAll();
   newTab(page('home'), priv);
-  render('tabs');
+  render('append');
   desktop.send('focus');
 }
 function openSettings() {
@@ -398,7 +436,7 @@ function closeTab(uid) {
     undo = drop(uid);
   if (['tabs', 'smart'].includes(topPanel()) && drawer.open) refreshPanel();
   else dismissAll();
-  render(on ? 'tabs' : 'chrome');
+  render(on ? 'tabs' : 'chrome', uid);
   if (undo) toast('Вкладка закрыта', 'restore');
   else if (!s.protectedWindow) toast('Приватная вкладка закрыта');
 }
@@ -413,18 +451,19 @@ function activate(uid) {
 }
 function bookmark() {
   if (privateMode()) return;
-  if (internal(current())) {
+  const here = current();
+  if (internal(here)) {
     showPanel('bookmarks');
     return;
   }
-  if (transientPage(current()) && !isBookmarked())
-    return toast('Временную страницу нельзя добавить в закладки');
-  if (isBookmarked()) {
-    s.bookmarks = s.bookmarks.filter((p) => p.url !== current().url);
+  const saved = isBookmarked(here.url);
+  if (transientPage(here) && !saved) return toast('Временную страницу нельзя добавить в закладки');
+  if (saved) {
+    s.bookmarks = s.bookmarks.filter((p) => p.url !== here.url);
     toast('Закладка удалена');
   } else {
     if (s.bookmarks.length >= limits.bookmarks) return toast('Для новой закладки освободите место в списке');
-    s.bookmarks.unshift({ ...current() });
+    s.bookmarks.unshift({ ...here });
     toast('Страница добавлена в закладки');
   }
   render('chrome');

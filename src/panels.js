@@ -1,4 +1,5 @@
 import { shieldPanel, shieldState } from './shield.js';
+import { pagedRows } from './library.js';
 import { devicesPanel } from './devices.js';
 import { toolsPanel } from './page-tools.js';
 import { recallPanel } from './recall.js';
@@ -31,6 +32,7 @@ import {
   current,
   privateMode,
   visibleTabs,
+  internal,
   isBookmarked,
   page,
   isPreset,
@@ -83,7 +85,6 @@ function pageList(list, cmd, remove) {
   return list.map((p, i) => pageRow(p, i, cmd, remove)).join('');
 }
 
-const pageSize = 80;
 export function libraryResults(kind, filter = '', page = 0) {
   const text = filter.trim().toLowerCase();
   const saved = kind === 'bookmarks',
@@ -94,28 +95,51 @@ export function libraryResults(kind, filter = '', page = 0) {
     if (!text || item.title.toLowerCase().includes(text) || item.url.toLowerCase().includes(text))
       indices.push(i);
   }
-  if (!indices.length) return empty('Search', 'Ничего не найдено');
-  const offset = Math.min(page, Math.floor((indices.length - 1) / pageSize)) * pageSize;
-  const batch = indices.slice(offset, offset + pageSize);
-  const html = batch
-    .map((i) => pageRow(items[i], i, saved ? 'saved' : 'visit', saved ? 'delsaved' : 'delhistory'))
-    .join('');
-  if (indices.length <= pageSize) return html;
-  const prev = Math.max(0, offset / pageSize - 1),
-    next = offset / pageSize + 1;
+  return pagedRows(indices, page, 'pageList', (i) =>
+    pageRow(items[i], i, saved ? 'saved' : 'visit', saved ? 'delsaved' : 'delhistory')
+  );
+}
+export function libraryHeader(kind) {
+  const secret = privateMode();
+  if (kind === 'bookmarks') {
+    if (secret || internal(current())) return '';
+    const saved = isBookmarked();
+    return (
+      link(
+        'bookmark',
+        saved ? 'StarOff' : 'Star',
+        saved ? 'Убрать страницу из закладок' : 'Добавить эту страницу'
+      ) + hr
+    );
+  }
+  const resume = secret
+    ? ''
+    : link('resume', 'Clock3', 'Продолжить работу', 'Найти по теме на устройстве') + hr;
+  if (!s.history.length && !s.queries.length) return resume + empty('History', 'Пока нет посещений');
   return (
-    `<div class="library-nav">${btn('pageList:' + prev, 'ChevronLeft', 'Назад', '', 17, offset ? '' : 'disabled')}
-    <span>${offset + 1}–${offset + batch.length} из ${indices.length}</span>
-    ${btn('pageList:' + next, 'ChevronRight', 'Дальше', '', 17, offset + batch.length < indices.length ? '' : 'disabled')}</div>` +
-    html
+    resume +
+    '<div class="list-head"><h3>Недавние страницы</h3><button class="text-link" data-do="wipe">Очистить</button></div>' +
+    (s.queries.length
+      ? `<details class="past-searches"><summary>История поиска · ${s.queries.length}</summary>${s.queries.map((q, i) => `<div class="listing"><button class="option" data-do="repeatQuery:${i}">${icon('History', 16)}<span>${esc(q)}</span></button>${btn('delQuery:' + i, 'X', 'Удалить запрос', '', 15)}</div>`).join('')}</details>`
+      : '')
   );
 }
 function library(kind) {
+  const header = '<div id="library-header">' + libraryHeader(kind) + '</div>';
+  if (!s[kind].length)
+    return (
+      header +
+      (kind === 'bookmarks'
+        ? empty('Bookmark', 'Нажмите на звезду в адресной строке сайта, чтобы сохранить закладку.')
+        : '')
+    );
   const placeholder = kind === 'bookmarks' ? 'Поиск по закладкам' : 'Поиск в истории';
   return (
+    header +
     (s[kind].length >= 10
       ? `<div class="library-search">${icon('Search', 16)}<input id="library-filter" type="search" autocomplete="off" maxlength="300" placeholder="${placeholder}" aria-label="${placeholder}"></div>`
-      : '') + `<div id="library-results" data-kind="${kind}">${libraryResults(kind)}</div>`
+      : '') +
+    `<div id="library-results" data-kind="${kind}">${libraryResults(kind)}</div>`
   );
 }
 const matchesTheme = (id) => id === s.theme && isPreset();
@@ -258,14 +282,6 @@ function browserPanel(type) {
     home = p.id === 'home' || p.id === 'settings',
     secret = privateMode();
   const key = (text) => (s.android ? '' : '<kbd>' + text + '</kbd>');
-  const history = () =>
-    s.history.length || s.queries.length
-      ? `<div class="list-head"><h3>Недавние страницы</h3><button class="text-link" data-do="wipe">Очистить</button></div>` +
-        (s.queries.length
-          ? `<details class="past-searches"><summary>История поиска · ${s.queries.length}</summary>${s.queries.map((q, i) => `<div class="listing"><button class="option" data-do="repeatQuery:${i}">${icon('History', 16)}<span>${esc(q)}</span></button>${btn('delQuery:' + i, 'X', 'Удалить запрос', '', 15)}</div>`).join('')}</details>`
-          : '') +
-        (s.history.length ? library('history') : '')
-      : empty('History', 'Пока нет посещений');
   switch (type) {
     case 'resume':
       return recallPanel();
@@ -453,23 +469,8 @@ function browserPanel(type) {
         link('history', 'History', 'История Vela', 'Записей — ' + s.history.length)
       );
     case 'history':
-      return (
-        (!secret ? link('resume', 'Clock3', 'Продолжить работу', 'Найти по теме на устройстве') + hr : '') +
-        history()
-      );
     case 'bookmarks':
-      return (
-        (!secret && !home
-          ? link(
-              'bookmark',
-              isBookmarked() ? 'StarOff' : 'Star',
-              isBookmarked() ? 'Убрать страницу из закладок' : 'Добавить эту страницу'
-            ) + hr
-          : '') +
-        (s.bookmarks.length
-          ? library('bookmarks')
-          : empty('Bookmark', 'Нажмите на звезду в адресной строке сайта, чтобы сохранить закладку.'))
-      );
+      return library(type);
     case 'downloads':
       if (s.android)
         return (

@@ -492,6 +492,9 @@ impl Session {
                     self.emit(Some(self.assistant.status()));
                 }
             }
+            6 if self.foreground && !self.protected && !self.layout.private => {
+                self.devices.request(devices::Request::NetworkReady);
+            }
             _ => {}
         }
         self.receive(&view);

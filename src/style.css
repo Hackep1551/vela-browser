@@ -463,6 +463,12 @@ small {
 .tab:focus-within .tabclose {
   opacity: 1;
 }
+/* The sliding selection already provides motion. Hover still fades in. */
+.tablist .tab:not(:hover),
+.tablist .tab:not(:hover) .tabselect,
+.tablist .tab:not(:hover) .tabclose {
+  transition: none;
+}
 .tab.secret .tabselect,
 .tab.secret .tabselect svg {
   color: var(--accent);
@@ -1929,13 +1935,13 @@ dialog::backdrop {
   translate: 0 -2px;
 }
 .wallimage.north {
-  background: var(--north) center/cover;
+  background: var(--thumb-north) center/cover;
 }
 .wallimage.dawn {
-  background: var(--dawn) center/cover;
+  background: var(--thumb-dawn) center/cover;
 }
 .wallimage.orbit {
-  background: var(--orbit) center/cover #17151f;
+  background: var(--thumb-orbit) center/cover #17151f;
   background-blend-mode: screen;
 }
 .wallimage .icon {

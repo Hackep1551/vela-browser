@@ -16,7 +16,7 @@ import {
   internal,
 } from './model.js';
 
-export function tabImage(t, p) {
+function tabImage(t, p) {
   if (t.route && !t.loading) return icon('ShieldCheck', 17);
   if (!internal(p)) {
     if (t.asleep) return icon('Moon', 16);
@@ -27,22 +27,47 @@ export function tabImage(t, p) {
   }
   return fav(t.priv ? 'private' : p.id, 18);
 }
-function tabList() {
-  const selected = active();
-  return `<div class="tablist" aria-label="Открытые вкладки">${heads()
-    .map(({ item: t, count, host }) => {
-      const p = current(t),
-        on = selected === t;
-      const title =
-        (t.route ? (s.route?.tor ? 'Tor · ' : 'Прокси · ') : t.priv ? 'Приватно · ' : '') + p.title;
-      return `<div class="tab ${count > 1 ? 'gathered' : ''} ${on ? 'selected' : ''} ${t.priv ? 'secret' : ''}" data-id="${t.uid}">
+function tabTitle(t, p) {
+  return (t.route ? (s.route?.tor ? 'Tor · ' : 'Прокси · ') : t.priv ? 'Приватно · ' : '') + p.title;
+}
+export function updateTab(el, t, image = true) {
+  const p = current(t),
+    label = tabTitle(t, p);
+  const button = $('.tabselect', el);
+  if (button.title !== label) {
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.lastElementChild.textContent = label;
+    const close = $('.tabclose', el);
+    close.title = 'Закрыть вкладку «' + label + '»';
+    close.setAttribute('aria-label', close.title);
+  }
+  if (image) button.firstElementChild.outerHTML = tabImage(t, p);
+}
+function tabHTML(t, on, count = 1, host = '') {
+  const p = current(t);
+  const title = tabTitle(t, p);
+  return `<div class="tab ${count > 1 ? 'gathered' : ''} ${on ? 'selected' : ''} ${t.priv ? 'secret' : ''}" data-id="${t.uid}">
     <button class="tabselect" data-do="tab:${t.uid}" aria-pressed="${on}" aria-label="${esc(title)}" title="${esc(title)}">
     ${tabImage(t, p)}<span dir="auto">${esc(title)}</span></button>
     ${count > 1 ? '<button class="group-count" title="Показать группу ' + esc(host) + '" data-do="openGroup:' + t.uid + '">' + count + '</button>' : ''}
     ${btn('close:' + t.uid, 'X', 'Закрыть вкладку «' + title + '»', 'tabclose', 14)}
   </div>`;
-    })
-    .join('')}</div>`;
+}
+function tabRows() {
+  const selected = active();
+  return heads()
+    .map(({ item, count, host }) => tabHTML(item, item === selected, count, host))
+    .join('');
+}
+export function refreshTabGroups() {
+  const list = $('.tablist');
+  if (!list) return;
+  list.innerHTML = tabRows();
+  $('.tab.selected', list)?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+}
+function tabList() {
+  return `<div class="tablist" aria-label="Открытые вкладки">${tabRows()}</div>`;
 }
 const logo = () => `<span class="word" data-drag title="Vela">${mark(27)}</span>`;
 const windowControls = () =>
@@ -68,10 +93,26 @@ function side() {
   ${btn('collapse', 'PanelLeftOpen', 'Показать названия вкладок', 'expand-side', 16)}</div>
  </aside><button aria-label="Скрыть вкладки" data-do="mobile" class="shade"></button>`;
 }
+const allTabsButton = () => btn('tabs', 'ChevronDown', 'Все вкладки', 'alltabs', 17);
+export function appendTab(list) {
+  list.insertAdjacentHTML('beforeend', tabHTML(active(), false));
+  const count = space().tabs.length;
+  if (s.layout !== 'top') $('.dock-title span').textContent = count;
+  else if (count === 2) $('.grow', list.parentElement).insertAdjacentHTML('afterend', allTabsButton());
+  return list.lastElementChild;
+}
+export function removeTab(list, uid, simple) {
+  const closed = simple && $('.tab[data-id="' + uid + '"]', list);
+  if (closed) closed.remove();
+  else list.innerHTML = tabRows();
+  const count = simple ? list.childElementCount : visibleTabs().length;
+  if (s.layout !== 'top') $('.dock-title span').textContent = count;
+  else if (count < 2) $('.alltabs', list.parentElement)?.remove();
+}
 function top() {
   return `<nav class="horizontal" aria-label="Вкладки">${logo()}
  ${tabList()}${btn('new', 'Plus', 'Добавить вкладку', '', 19)}
- <div class="grow" data-drag></div>${visibleTabs().length > 1 ? btn('tabs', 'ChevronDown', 'Все вкладки', 'alltabs', 17) : ''}${windowControls()}
+ <div class="grow" data-drag></div>${visibleTabs().length > 1 ? allTabsButton() : ''}${windowControls()}
  </nav>`;
 }
 // Navigation callbacks can arrive while the user is entering another address.
@@ -101,7 +142,7 @@ export function syncNativeTools() {
     syncBookmark();
   }
   const forward = $('[data-do="forward"]', bar);
-  forward.disabled = !t.forward;
+  if (forward) forward.disabled = !t.forward;
   const refresh = $('.refresh', bar),
     cmd = t.loading ? 'stop' : 'reload';
   if (refresh.dataset.do !== cmd) {
@@ -117,37 +158,48 @@ export function tools() {
     home = internal(p),
     priv = privateMode(),
     topbar = s.layout === 'top',
+    saved = !priv && !home && isBookmarked(p.url),
     refreshButton =
       t.loading && !home
         ? btn('stop', 'X', 'Остановить', 'refresh', 18)
         : btn('reload', 'RotateCw', 'Обновить', 'refresh', 16);
   return `<header class="toolbar" aria-label="Навигация">
- ${topbar ? '' : logo() + btn('mobile', 'PanelLeft', 'Показать вкладки', 'mobilebtn')}
+ ${
+   s.android
+     ? ''
+     : `${topbar ? '' : logo() + btn('mobile', 'PanelLeft', 'Показать вкладки', 'mobilebtn')}
  <div class="travel">
  ${btn('flip', topbar ? 'PanelLeft' : 'PanelTop', topbar ? 'Вкладки сбоку' : 'Вкладки сверху', 'flip', 17)}
  <span class="bar-sep"></span>
  ${btn('back', 'ArrowLeft', 'Назад', '', 18, t.idx === 0 && p.id !== 'settings' ? 'disabled' : '')}
  ${btn('forward', 'ArrowRight', 'Вперёд', 'next', 18, !(t.idx === 0 ? t.stack.length > 1 : t.forward) ? 'disabled' : '')}
- ${s.android ? '' : refreshButton}
+ ${refreshButton}
  ${!home ? btn('home', 'House', 'На стартовую', 'go-home', 17) : ''}
- </div>
+ </div>`
+ }
  <div class="address">
  ${btn('info', priv ? 'EyeOff' : home ? 'SlidersHorizontal' : p.url.startsWith('http:') ? 'TriangleAlert' : 'Info', 'Сведения о странице', 'urlinfo', 15)}
  <input autocomplete="off" autocapitalize="off" spellcheck="false" id="urlbar" value="${esc(home && priv ? (t.route ? 'vela://protected' : 'vela://private') : p.url)}" aria-label="Адресная строка" maxlength="16384">
  ${s.android && !home ? refreshButton : ''}
- ${priv ? `<button data-do="privacy" class="private-tag ${t.route ? 'secure-tag' : ''}">${t.route ? (s.route?.tor ? 'Tor' : 'Прокси') : 'Приватно'}</button>` : home ? btn('bookmarks', 'Star', 'Закладки', '', 16) : btn('bookmark', 'Star', isBookmarked() ? 'Убрать из закладок' : 'Добавить в закладки', isBookmarked() ? 'lit' : '', 16)}
+ ${priv ? `<button data-do="privacy" class="private-tag ${t.route ? 'secure-tag' : ''}">${t.route ? (s.route?.tor ? 'Tor' : 'Прокси') : 'Приватно'}</button>` : home ? btn('bookmarks', 'Star', 'Закладки', '', 16) : btn('bookmark', 'Star', saved ? 'Убрать из закладок' : 'Добавить в закладки', saved ? 'lit' : '', 16)}
  </div>
  ${!home && t.zoom && t.zoom !== 1 ? `<button class="zoom-tag" data-do="actual" title="Вернуть масштаб 100%">${Math.round(t.zoom * 100)}%</button>` : ''}
  <div class="extras">
  ${!priv && !s.android ? `<span class="pinned-actions">${pinnedActions()}</span>${btn('extensions', 'Puzzle', 'Расширения', 'extension-tool', 18)}` : ''}
  ${!priv ? btn('assistant', 'Sparkles', s.android ? 'Помощник Vela AI' : 'Помощник Vela AI · ' + mod + ' ⇧ A', 'ai-tool', 19, 'aria-controls="assistant" aria-expanded="false"') : ''}
- ${btn('privacy', priv ? 'EyeOff' : 'Shield', 'Приватность', 'shield', 20)}
+ ${
+   s.android
+     ? ''
+     : `${btn('privacy', priv ? 'EyeOff' : 'Shield', 'Приватность', 'shield', 20)}
  ${btn('downloads', 'ArrowDownToLine', 'Загрузки', 'top-download', 18)}
- <button class="who" aria-label="Профиль и пространства" title="${esc(space().name)} · Сменить пространство" data-do="spaces">${avatar()}</button>
+ <button class="who" aria-label="Профиль и пространства" title="${esc(space().name)} · Сменить пространство" data-do="spaces">${avatar()}</button>`
+ }
  ${btn('menu', 'EllipsisVertical', 'Меню Vela', 'more', 20)}
  </div>${topbar ? '' : windowControls()}</header>`;
 }
 export function chromeHTML() {
+  // The phone switcher owns the tab list and navigation controls.
+  if (s.android) return tools();
   return (s.layout === 'top' ? top() : side()) + tools();
 }
 const hour = () => `<time class="hour">${clock()}</time>`;
@@ -241,6 +293,10 @@ export function renderPage() {
   web.innerHTML = preview ? homePage() : home ? (priv ? privatePage() : homePage()) : webPlaceholder();
 }
 export function updateTime() {
-  $$('.hour').forEach((el) => (el.textContent = clock()));
-  $$('.date').forEach((el) => (el.textContent = dateText()));
+  if (current().id !== 'home' && !document.body.classList.contains('customizing')) return;
+  const now = new Date();
+  for (const el of $$('.hour,.date')) {
+    const value = el.classList.contains('hour') ? clock(now) : dateText(now);
+    if (el.textContent !== value) el.textContent = value;
+  }
 }

@@ -158,11 +158,18 @@ export function smartPanel() {
   );
 }
 
-export function createSmart({ api, send, all, close }) {
+export function createSmart({ api, send, all, close, queueTab }) {
   let asked = false,
     last = 0,
+    cursor = 0,
+    call = 0,
     timer;
-  const pending = new Map();
+  let pending = new WeakMap();
+  const retryAt = new WeakMap();
+  const reset = (t) => {
+    pending.delete(t);
+    retryAt.delete(t);
+  };
   const canSleep = (t) =>
     t &&
     t !== active() &&
@@ -176,15 +183,25 @@ export function createSmart({ api, send, all, close }) {
   function sleep(manual = false) {
     if (privateMode() || s.protectedWindow) return;
     const now = Date.now();
+    const tabs = all();
+    const start = manual ? 0 : cursor;
     let count = 0;
-    for (const t of all()) {
-      if (!canSleep(t) || (!manual && (!t.lastUsed || now - t.lastUsed < 900000))) continue;
-      const q = pending.get(t.uid);
-      if (q && now - q.time < 12000) continue;
+    // A protected form or an unresponsive renderer must not block the rest of the queue.
+    for (let offset = 0; offset < tabs.length; offset++) {
+      const index = (start + offset) % tabs.length;
+      const t = tabs[index];
+      if (!canSleep(t)) continue;
+      if (!manual && (!t.lastUsed || now - t.lastUsed < 900000 || now < retryAt.get(t))) continue;
+      const q = pending.get(t);
+      if (q && now - q.time < 15000) continue;
       count++;
-      pending.set(t.uid, { time: now, at: current(t).url });
-      send('pageTool', { id: t.uid, action: 'idle' });
-      if (!manual && count >= 3) break;
+      pending.set(t, { time: now, at: current(t).url, manual, call: ++call });
+      retryAt.set(t, now + 300000);
+      send('pageTool', { id: t.uid, action: 'idle', call });
+      if (!manual) {
+        cursor = (index + 1) % tabs.length;
+        if (count >= 3) break;
+      }
     }
     if (manual) api.toast(count ? 'Проверяю фоновые страницы' : 'Нет подходящих фоновых страниц');
   }
@@ -201,14 +218,17 @@ export function createSmart({ api, send, all, close }) {
     try {
       localStorage.setItem(key, JSON.stringify(Object.fromEntries(prefs.map((k) => [k, s.settings[k]]))));
     } catch {}
-    plan();
+    if (pref === 'tabSleep') {
+      pending = new WeakMap();
+      plan();
+    }
     api.render('chrome');
     api.refreshPanel();
   });
   return {
     visit(t) {
+      reset(t);
       t.lastUsed = Date.now();
-      if (!t.priv && grouping()) api.render('chrome');
       if (
         asked ||
         !s.settings.tabOffers ||
@@ -232,15 +252,19 @@ export function createSmart({ api, send, all, close }) {
       if (prev) prev.lastUsed = Date.now();
       last = id;
       active().lastUsed = Date.now();
-      pending.delete(id);
+      reset(active());
     },
     idle(msg, t) {
-      const q = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (!q || !msg.ok || !canSleep(t) || q.at !== current(t).url || Date.now() - q.time > 15000) return;
+      const q = pending.get(t);
+      if (!q || q.call !== msg.call) return;
+      pending.delete(t);
+      if (!msg.ok || !canSleep(t) || privateMode() || s.protectedWindow) return;
+      if ((!q.manual && !s.settings.tabSleep) || q.at !== current(t).url || Date.now() - q.time > 15000)
+        return;
+      retryAt.delete(t);
       close(t);
       t.asleep = true;
-      api.render('chrome');
+      queueTab(t);
       if ($('#drawer[open][data-page="smart"]')) api.refreshPanel();
     },
     command(name, i) {

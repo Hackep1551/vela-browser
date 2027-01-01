@@ -1,4 +1,5 @@
-import { $, $$, btn, esc, icon } from './kit.js';
+import { $, btn, clock, esc, icon } from './kit.js';
+import { createPicker } from './device-picker.js';
 import {
   space,
   transientPage,
@@ -10,7 +11,7 @@ import {
   rememberQuery,
   searchTerm,
 } from './model.js';
-import { limits } from './transfer.js';
+import { limits, visitStamp } from './transfer.js';
 import { recallResults } from './recall.js';
 
 const slot = 'vela.inbox.v1';
@@ -26,7 +27,7 @@ const empty = () => Object.fromEntries(Object.keys(keys).map((k) => [k, false]))
 let status = { stage: 'off' },
   box = { links: [], pending: [] },
   sub = '',
-  selected = [],
+  picker,
   approve = '',
   draft = '';
 const openPanel = () => !!$('#drawer[open][data-page="devices"]') && !privateMode();
@@ -59,13 +60,14 @@ const row = (act, sym, title, help = '') =>
   icon('ChevronRight', 15) +
   '</button>';
 const note = (t) => '<p class="notice">' + esc(t) + '</p>';
-const allowed = (p) => {
+const shareablePage = (p) => {
   if (!p || internal(p) || transientPage(p) || !p.url || p.url.length > 4096) return false;
   try {
-    const u = new URL(p.url),
+    const item = realPage(p.url, p.title);
+    if (!item) return false;
+    const u = new URL(item.url),
       host = u.hostname.replace(/\.+$/, '');
     if (
-      !realPage(u.href) ||
       !host.includes('.') ||
       /^[\d.]+$/.test(host) ||
       host.includes(':') ||
@@ -81,11 +83,12 @@ const allowed = (p) => {
         )
       )
         return false;
-    return true;
+    return item;
   } catch {
     return false;
   }
 };
+const allowed = (p) => !!shareablePage(p);
 const eligible = (t) => t && !t.priv && !t.temporary && !t.error && !t.empty && allowed(current(t));
 function page(p, category, stamp = 0) {
   const url = new URL(p.url);
@@ -176,27 +179,10 @@ function connected() {
       button('deviceAllow', 'Разрешить обмен', 'Check') +
       button('deviceBack', 'Отмена', '', 'second')
     );
-  if (sub === 'pick')
+  if (sub === 'pick' && picker)
     return (
-      card('ArrowUpRight', 'Отправить ссылки', 'Другой браузер не будет открывать их автоматически.') +
-      selected
-        .map(
-          ({ p, category }, i) =>
-            '<label class="option device-entry"><input data-device-item="' +
-            i +
-            '" type="checkbox"><span>' +
-            esc(p.title) +
-            '<small>' +
-            esc(category === 'star' ? 'Закладка' : 'Вкладка') +
-            ' · ' +
-            esc(new URL(p.url).host) +
-            '</small></span></label>'
-        )
-        .join('') +
-      (selected.length
-        ? button('deviceSend', 'Отправить выбранные', 'ArrowUpRight')
-        : note('Здесь появятся обычные сайты и закладки. Служебные и локальные адреса пропускаются.')) +
-      button('deviceBack', 'Назад', '', 'second')
+      card('ArrowUpRight', 'Отправить ссылки', 'На втором устройстве они откроются только по нажатию.') +
+      picker.panel()
     );
   if (sub === 'inbox')
     return (
@@ -329,9 +315,14 @@ function snapshot(options, incremental, send) {
   if (!incremental) previous = new WeakMap();
   function update(p, category, stamp = 0) {
     if (!p) return;
-    const key = category + '|' + stamp + '|' + p.url;
-    if (previous.get(p) === key) return;
-    previous.set(p, key);
+    // Keep the original URL reference instead of copying every address on each edit.
+    let sent = previous.get(p);
+    if (!sent || sent.url !== p.url) {
+      sent = { url: p.url };
+      previous.set(p, sent);
+    }
+    if (sent[category] === stamp) return;
+    sent[category] = stamp;
     if (allowed(p)) push(page(p, category, stamp));
   }
   let part = [],
@@ -350,8 +341,12 @@ function snapshot(options, incremental, send) {
   if (options.tabs)
     for (const sp of s.spaces)
       for (const t of sp.tabs) if (!t.priv && !t.temporary && !t.empty && !t.error) update(current(t), 'tab');
-  if (options.bookmarks) for (const p of s.bookmarks.slice(0, limits.bookmarks)) update(p, 'bookmark');
-  if (options.history) for (const p of s.history.slice(0, limits.history)) update(p, 'visit', p.visited || 0);
+  if (options.bookmarks)
+    for (let i = 0; i < Math.min(s.bookmarks.length, limits.bookmarks); i++)
+      update(s.bookmarks[i], 'bookmark');
+  if (options.history)
+    for (let i = 0; i < Math.min(s.history.length, limits.history); i++)
+      update(s.history[i], 'visit', s.history[i].visited || 0);
   send(part, true);
 }
 function storeBox() {
@@ -369,22 +364,22 @@ function loadBox() {
   } catch {}
 }
 function apply(pages, saveProfile) {
-  const next = { bookmarks: s.bookmarks.slice(), history: s.history.slice(), links: box.links.slice() },
+  const next = { bookmarks: s.bookmarks, history: s.history, links: box.links },
     queries = [];
   let added = 0;
   let bookmarks, visits, known;
   for (const p of pages) {
-    if (!allowed(p)) throw Error();
-    const item = realPage(p.url, p.title);
+    const item = shareablePage(p);
     if (!item) throw Error();
     if (['star', 'bookmark'].includes(p.category)) {
       bookmarks ??= new Set(next.bookmarks.map((p) => p.url));
       if (bookmarks.has(item.url)) continue;
       bookmarks.add(item.url);
       if (next.bookmarks.length >= limits.bookmarks) throw Error();
+      if (next.bookmarks === s.bookmarks) next.bookmarks = s.bookmarks.slice();
       next.bookmarks.push(item);
     } else if (p.category === 'visit') {
-      const visited = Math.min(Date.now(), p.stamp);
+      const visited = visitStamp(p.stamp);
       visits ??= new Set(next.history.map((p) => (p.visited || 0) + '|' + p.url));
       const id = visited + '|' + item.url;
       if (!visited) known ??= new Set(next.history.map((p) => p.url));
@@ -393,10 +388,11 @@ function apply(pages, saveProfile) {
       known?.add(item.url);
       if (visited) {
         item.visited = visited;
-        item.time = new Date(visited).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        item.time = clock(new Date(visited));
       }
+      if (next.history === s.history) next.history = s.history.slice();
       next.history.push(item);
-      queries.push(searchTerm(item.url));
+      if (s.queries.length < 100) queries.push(searchTerm(item.url));
     } else if (['link', 'tab'].includes(p.category)) {
       next.links = next.links.filter((a) => a.url !== item.url);
       next.links.unshift(item);
@@ -406,16 +402,25 @@ function apply(pages, saveProfile) {
   if (added) {
     const prev = { bookmarks: s.bookmarks, history: s.history, queries: s.queries.slice() },
       links = box.links;
+    let wroteInbox = false;
     try {
-      box.links = next.links.slice(0, 128);
+      if (next.history !== prev.history) {
+        s.history = next.history.sort((a, b) => (b.visited || 0) - (a.visited || 0)).slice(0, limits.history);
+        for (const q of queries) rememberQuery(q, true);
+      }
       s.bookmarks = next.bookmarks;
-      s.history = next.history.sort((a, b) => (b.visited || 0) - (a.visited || 0)).slice(0, limits.history);
-      for (const q of queries) rememberQuery(q, true);
-      if (pages.some((p) => p.category === 'link' || p.category === 'tab')) storeBox();
-      if (bookmarks || visits) saveProfile();
+      if (next.links !== links) {
+        box.links = next.links.slice(0, 128);
+        storeBox();
+        wroteInbox = true;
+      }
+      if (s.bookmarks !== prev.bookmarks || s.history !== prev.history) saveProfile();
     } catch (err) {
       Object.assign(s, prev);
       box.links = links;
+      // A mixed batch may have saved the inbox before the profile hit its quota.
+      // Put the previous inbox back so a restart and a retry see the same state.
+      if (wroteInbox) storeBox();
       throw err;
     }
   }
@@ -423,6 +428,11 @@ function apply(pages, saveProfile) {
 }
 export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
   const tell = (op, args = {}) => send('devices', { request: { op, ...args } });
+  // Android reports validated network changes directly to the native worker.
+  window.addEventListener('online', () => {
+    if (!s.android && !privateMode() && !s.protectedWindow && status.paired && status.stage === 'offline')
+      tell('networkReady');
+  });
   const refresh = () => {
     if (openPanel()) api.refreshPanel();
   };
@@ -432,6 +442,7 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
   };
   const clear = () => {
     previous = new WeakMap();
+    picker = null;
     box = { links: [], pending: [] };
     try {
       storeBox();
@@ -443,6 +454,7 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
     show();
   };
   document.addEventListener('change', (e) => {
+    if (e.target.dataset.deviceItem != null && sub === 'pick' && openPanel()) return picker?.mark(e.target);
     const key = e.target.dataset.deviceOpt;
     if (!openPanel() || !Object.hasOwn(keys, key)) return;
     if (e.target.checked && ['logins', 'cards', 'api', 'history'].includes(key)) {
@@ -454,12 +466,13 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
   });
   document.addEventListener('input', (e) => {
     if (e.target.id === 'device-ticket') draft = e.target.value.trim();
+    if (e.target.id === 'device-filter' && sub === 'pick' && openPanel()) picker?.update(0, e.target.value);
   });
   const pairing = () =>
     !status.paired && ['invite', 'confirm', 'confirming', 'starting'].includes(status.stage);
   new MutationObserver(() => {
     if (openPanel()) return;
-    selected = [];
+    picker = null;
     draft = '';
     approve = '';
     sub = '';
@@ -534,7 +547,7 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
         break;
       case 'deviceBack':
         approve = '';
-        selected = [];
+        picker = null;
         show();
         break;
       case 'deviceInbox':
@@ -553,21 +566,27 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
         }
         break;
       case 'devicePick':
-        selected = [
+        picker = createPicker([
           ...space()
             .tabs.filter(eligible)
-            .map((t) => ({ category: 'link', p: current(t) })),
+            .map((t) => ({ category: 'link', p: { ...current(t) } })),
           ...s.bookmarks.filter(allowed).map((p) => ({ category: 'star', p })),
-        ];
+        ]);
         show('pick');
+        $('.drawbody', $('#drawer')).scrollTop = 0;
+        break;
+      case 'deviceReview':
+        if (sub === 'pick') picker?.review();
+        break;
+      case 'devicePage':
+        if (sub === 'pick') picker?.update(i);
         break;
       case 'deviceSend': {
-        const items = $$('[data-device-item]:checked')
-          .map((el) => selected[Number(el.dataset.deviceItem)])
-          .filter(Boolean);
-        if (!items.length) return (api.toast('Отметьте ссылки для отправки'), true);
+        if (sub !== 'pick' || !picker) break;
+        const items = picker.items();
+        if (!items.length) return api.toast('Отметьте ссылки для отправки'), true;
         if (box.pending.length + items.length > 128)
-          return (api.toast('В очереди помещается до 128 ссылок'), true);
+          return api.toast('В очереди помещается до 128 ссылок'), true;
         const n = box.pending.length,
           at = Date.now() * 1000;
         for (const { p, category } of items)
@@ -575,7 +594,7 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
         try {
           storeBox();
           tell('refresh');
-          selected = [];
+          picker = null;
           show();
           api.toast('Ссылки добавлены в очередь');
         } catch {
@@ -625,15 +644,18 @@ export function createDevices({ api, send, saveProfile, open, syncBookmark }) {
         } catch {}
         tell('stored', { call: msg.call, added, ok });
         if (added) {
+          const bookmarks = msg.pages.some((p) => p.category === 'bookmark' || p.category === 'star');
+          const history = msg.pages.some((p) => p.category === 'visit');
           const results = $('#drawer[open] #recall-results');
-          if (results) results.innerHTML = recallResults(s.recall || '');
-          if (msg.pages.some((p) => p.category === 'bookmark' || p.category === 'star')) syncBookmark();
+          if (results && (bookmarks || history)) results.innerHTML = recallResults(s.recall || '');
+          if (bookmarks) syncBookmark();
           if (msg.pages.some((p) => p.category === 'link'))
             api.toast('С другого устройства получены ссылки', 'devices', 'Показать');
+          const panel = $('#drawer[open]')?.dataset.page;
           if (
-            sub !== 'pick' &&
-            $('#drawer[open]') &&
-            ['devices', 'history', 'bookmarks'].includes($('#drawer').dataset.page)
+            (panel === 'devices' && sub !== 'pick') ||
+            (panel === 'history' && history) ||
+            (panel === 'bookmarks' && bookmarks)
           )
             api.refreshPanel();
         }

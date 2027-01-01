@@ -174,6 +174,8 @@ pub struct Browser {
     wallet: crate::wallet::Wallet,
     ready: bool,
     maximized: bool,
+    #[cfg(windows)]
+    minimized: bool,
     checking_updates: bool,
     updater: crate::installer::Updater,
     pending_update: Option<crate::platform_update::Prepared>,
@@ -226,6 +228,8 @@ impl Browser {
             testing,
             ready: false,
             maximized: false,
+            #[cfg(windows)]
+            minimized: false,
             checking_updates: false,
             updater: Default::default(),
             pending_update: None,
@@ -262,7 +266,32 @@ impl Browser {
         }
         // An empty home does not need a second WebView2 environment.
     }
+    // Background tabs are already in low-memory mode. Minimize and restore
+    // only affect the shell and the one or two pages still on screen.
+    #[cfg(windows)]
+    pub(crate) fn set_minimized(&mut self, minimized: bool) {
+        if self.minimized == minimized {
+            return;
+        }
+        self.minimized = minimized;
+        windows_host::inactive(&self.ui, minimized);
+        for id in [self.visible, self.placement.beside.map(|p| p.id)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(page) = self.guests.get(&id) {
+                windows_host::inactive(&page.view, minimized);
+            }
+        }
+    }
     pub fn resize(&mut self) {
+        #[cfg(windows)]
+        {
+            self.set_minimized(self.host.window.is_minimized());
+            if self.minimized {
+                return;
+            }
+        }
         let maximized = self.host.window.is_maximized();
         if maximized != self.maximized {
             self.maximized = maximized;
@@ -303,6 +332,14 @@ impl Browser {
     }
     pub fn sender(&self) -> Tx {
         self.tx.clone()
+    }
+    #[cfg(windows)]
+    pub fn pair_memory_target(&self, low: bool) -> bool {
+        self.pair_ready()
+            && self.guests.len() == 2
+            && std::iter::once(&self.ui)
+                .chain(self.guests.values().map(|guest| &guest.view))
+                .all(|view| windows_host::low_memory(view) == Some(low))
     }
     #[cfg(windows)]
     pub fn native_prompts_off(&self) -> bool {
@@ -580,7 +617,7 @@ impl Browser {
                 && engine::place(&g.view, &secondary, self.host.window.scale_factor());
             #[cfg(windows)]
             if show && old_side != new_side {
-                windows_host::inactive(&g.view, false);
+                windows_host::inactive(&g.view, self.minimized);
             }
             let _ = g.view.set_visible(show);
         }
@@ -623,7 +660,7 @@ impl Browser {
             let show = engine::place(&tab.view, &self.placement, self.host.window.scale_factor());
             if show && (self.visible != Some(id) || was_covered) {
                 #[cfg(windows)]
-                windows_host::inactive(&tab.view, false);
+                windows_host::inactive(&tab.view, self.minimized);
                 let _ = tab.view.set_visible(true);
                 if self.placement.masks.is_empty() {
                     let _ = tab.view.focus();

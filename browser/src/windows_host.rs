@@ -320,6 +320,15 @@ pub fn inactive(view: &WebView, idle: bool) {
     }
 }
 
+pub fn low_memory(view: &WebView) -> Option<bool> {
+    unsafe {
+        let engine = view.webview().cast::<ICoreWebView2_19>().ok()?;
+        let mut level = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL;
+        engine.MemoryUsageTargetLevel(&mut level).ok()?;
+        Some(level == COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW)
+    }
+}
+
 pub fn passwords(view: &WebView, enabled: bool) -> Result<()> {
     unsafe {
         view.webview()

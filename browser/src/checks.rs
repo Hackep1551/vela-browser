@@ -162,6 +162,15 @@ impl Check {
                 b.push(json!({"kind":"checked","ok":ok}));
                 None
             }
+            #[cfg(windows)]
+            "memory-low" | "memory-normal" => {
+                let low = s == "memory-low";
+                // The CLI test window stays hidden. Exercise the resize handler's
+                // memory policy on both live panes and read each target back.
+                b.set_minimized(low);
+                b.push(json!({"kind":"checked","ok":b.pair_memory_target(low)}));
+                None
+            }
             "pair-active" => {
                 b.push(json!({"kind":"checked","ok":b.page_count()==2&&b.pair_ready()}));
                 None

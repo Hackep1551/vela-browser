@@ -118,7 +118,7 @@ try {
     await q('#phone-bar').waitFor();
     assert.equal(await q('body').getAttribute('data-theme'), theme);
     assert.equal(await count(), '0');
-    assert.equal(await q('.tablist:visible').count(), 0);
+    assert.equal(await q('.tablist,.horizontal,#side,.travel,.who,.top-download').count(), 0);
     await checkFit('home ' + width);
     if (width === 390) {
       await q('#query').fill('пирог с капустой');
@@ -199,6 +199,34 @@ try {
     assert.equal(await count(), '2');
     await tap('tabs');
     assert.equal(await q('#drawer .listing').count(), 2);
+    await inMenu('split');
+    await q('#drawer [data-do^="pairTab:"]').first().tap();
+    await q('#drawer').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => window.commands.findLast((e) => e.cmd === 'show')?.layout?.beside);
+    const { layout } = await last('show');
+    const { area, beside } = layout;
+    const stacked = width < 660;
+    assert.equal(await q('#divider').getAttribute('aria-orientation'), stacked ? 'horizontal' : 'vertical');
+    assert(stacked ? area.y + area.h < beside.area.y : area.x + area.w < beside.area.x);
+    await page.evaluate((id) => window.__vela({ kind: 'focus', id }), beside.id);
+    await page.waitForFunction(
+      (id) => window.commands.findLast((e) => e.cmd === 'show')?.layout?.id === id,
+      beside.id
+    );
+    const nextLayout = (await last('show')).layout;
+    assert.equal(nextLayout.beside.id, layout.id);
+    assert.deepEqual(nextLayout.area, beside.area, 'focus must not relocate the views');
+    assert.deepEqual(nextLayout.beside.area, area);
+    assert.equal(await q('#urlbar').inputValue(), 'https://example.org/');
+    await tap('swapPanes');
+    await page.waitForFunction(({ x, y }) => {
+      const area = window.commands.findLast((e) => e.cmd === 'show').layout.area;
+      return x === area.x && y === area.y;
+    }, area);
+    await tap('expandPane:' + beside.id);
+    await q('#pair').waitFor({ state: 'hidden' });
+    assert.equal(await count(), '2');
+    await tap('tabs');
     await q('#drawer [data-do^="tab:"]').first().tap();
     await q('#drawer').waitFor({ state: 'hidden' });
     assert.equal(await q('#urlbar').inputValue(), 'https://example.org/');

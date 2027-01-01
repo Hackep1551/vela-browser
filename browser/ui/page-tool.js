@@ -1,7 +1,10 @@
 function pageTool(action) {
   'use strict';
   if (window !== top || !document.body || !/^https?:$/.test(location.protocol)) return {};
-  const media = [...document.querySelectorAll('video,audio')].slice(0, 48);
+  const players = document.querySelectorAll('video,audio');
+  // Keep a page alive if our bounded scan cannot rule out active media.
+  if (action === 'idle' && players.length > 48) return { ok: false };
+  const media = Array.prototype.slice.call(players, 0, 48);
   const playing = (m) => !m.paused && !m.ended;
   if (action === 'idle') {
     // Do not inspect input values. Keeping a tab is always preferable to losing edits.

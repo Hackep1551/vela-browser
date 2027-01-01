@@ -2,13 +2,12 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { build } from 'esbuild';
+import { families, installThemeFiles, subsets, themeFiles, themes } from './scripts/ui-assets.mjs';
 import * as Lucide from 'lucide';
 import * as brands from 'simple-icons';
 import { fileURLToPath } from 'node:url';
 process.chdir(path.dirname(fileURLToPath(import.meta.url)));
 const read = (p) => fs.readFileSync(p, 'utf8');
-const data = (file, type = 'image/webp') =>
-  'data:' + type + ';base64,' + fs.readFileSync(file).toString('base64');
 const symbols = {};
 const icons = [
   'Columns2',
@@ -150,29 +149,10 @@ for (const key of 'Github Figma Youtube Rust Spotify Telegram Notion Discord Gma
   const b = brands['si' + key];
   if (b) logos[key.toLowerCase()] = [b.path, '#' + b.hex];
 }
-const themes = ['north', 'dawn', 'orbit'];
-const assets = {},
-  thumbs = {};
-for (const t of themes) {
-  assets[t] = data('assets/' + t + '.webp');
-  const preview = 'assets/' + t + '-thumb.webp';
-  thumbs[t] = fs.existsSync(preview) ? data(preview) : assets[t];
-}
-let fonts = '',
-  credits = '';
-for (const font of ['inter', 'manrope', 'onest']) {
+installThemeFiles('browser/ui');
+let credits = '';
+for (const font of families) {
   const folder = 'node_modules/@fontsource-variable/' + font + '/';
-  for (const part of ['latin', 'cyrillic']) {
-    const url = data(folder + 'files/' + font + '-' + part + '-wght-normal.woff2', 'font/woff2');
-    fonts +=
-      '@font-face{font-family:' +
-      font +
-      ';font-weight:100 900;font-style:normal;font-display:swap;src:url(' +
-      url +
-      ') format("woff2");' +
-      (part === 'cyrillic' ? 'unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116;' : '') +
-      '}\n';
-  }
   credits += font + '\n' + read(folder + 'LICENSE') + '\n';
 }
 credits +=
@@ -195,8 +175,7 @@ const nativeScript = (
     minify: true,
   })
 ).outputFiles[0].text;
-const nativeWindow = read('src/window.html')
-  .replace('/*FONTS*/', () => fonts)
+const template = read('src/window.html')
   .replace(
     '/*THEME*/',
     () =>
@@ -218,14 +197,53 @@ const nativeWindow = read('src/window.html')
       '\n' +
       read('browser/ui/panes.css')
   )
-  .replace('/*DATA*/', () => `const LIB=${JSON.stringify({ symbols, logos, assets, thumbs })};`)
   .replace('/*BUNDLE*/', () => nativeScript.replace(/<\/script/gi, '<\\/script'))
   .replace('/*CREDITS*/', () => credits.replaceAll('--', '—'));
-// Only the bundled interface script may run in the privileged document.
-const program = nativeWindow.match(/<script>([\s\S]+?)<\/script>/)[1].replace(/\r\n?/g, '\n');
-const hash = createHash('sha256').update(program, 'utf8').digest('base64');
-fs.writeFileSync(
-  'browser/ui/vela.html',
-  nativeWindow.replace("script-src 'unsafe-inline'", "script-src 'sha256-" + hash + "'")
-);
-console.log('Browser UI · ' + Math.round(Buffer.byteLength(nativeWindow) / 1024) + ' KiB');
+
+// In WebView2 a self-contained document uses less private memory across long
+// sessions. WebKit and Android load only the selected wallpaper and font.
+function writeWindow(filename, embedded) {
+  function resource(name) {
+    const source = themeFiles.get(name);
+    if (!source) throw Error('Unregistered theme file ' + name);
+    if (!embedded) return 'theme/' + name;
+    const mime = name.endsWith('.webp') ? 'image/webp' : 'font/woff2';
+    return 'data:' + mime + ';base64,' + fs.readFileSync(source).toString('base64');
+  }
+  const assets = {},
+    thumbs = {};
+  for (const t of themes) {
+    assets[t] = resource(t + '.webp');
+    thumbs[t] = resource(t + '-thumb.webp');
+  }
+  let fonts = '';
+  for (const font of families) {
+    for (const part of subsets) {
+      const url = resource(font + '-' + part + '.woff2');
+      fonts +=
+        '@font-face{font-family:' +
+        font +
+        ';font-weight:100 900;font-style:normal;font-display:swap;src:url(' +
+        url +
+        ') format("woff2");' +
+        (part === 'cyrillic' ? 'unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116;' : '') +
+        '}\n';
+    }
+  }
+  const policy = embedded ? 'img-src data:; font-src data:' : "img-src 'self' data:; font-src 'self'";
+  const html = template
+    .replace('/*MEDIA_POLICY*/', policy)
+    .replace('/*FONTS*/', () => fonts)
+    .replace('/*DATA*/', () => 'const LIB=' + JSON.stringify({ symbols, logos, assets, thumbs }) + ';');
+  // Only the bundled interface script may run in the privileged document.
+  const program = html.match(/<script>([\s\S]+?)<\/script>/)[1].replace(/\r\n?/g, '\n');
+  const hash = createHash('sha256').update(program, 'utf8').digest('base64');
+  fs.writeFileSync(
+    'browser/ui/' + filename,
+    html.replace("script-src 'unsafe-inline'", "script-src 'sha256-" + hash + "'")
+  );
+  console.log('Browser UI · ' + filename + ' · ' + Math.round(Buffer.byteLength(html) / 1024) + ' KiB');
+}
+
+writeWindow('vela.html', false);
+writeWindow('vela-windows.html', true);

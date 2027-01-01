@@ -363,6 +363,44 @@ body.has-peek #web {
   text-align: center;
   letter-spacing: 2px;
 }
+.device-picker-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 2px 3px 6px;
+  background: var(--overlay);
+  border-bottom: 1px solid var(--stroke);
+}
+.device-picker-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.device-picker-filter .library-search {
+  flex: 1;
+  min-width: 0;
+  margin: 4px 0;
+}
+.device-picker-filter .tool {
+  flex: none;
+  width: 41px;
+  height: 41px;
+  border-radius: 11px;
+  background: var(--surface);
+}
+.device-picker-filter .tool[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.device-picker-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.65fr;
+  gap: 9px;
+}
+.device-picker-actions .primary:disabled {
+  opacity: 0.5;
+}
 .device-entry input {
   accent-color: var(--accent);
   width: 18px;

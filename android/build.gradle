@@ -50,7 +50,7 @@ android {
         }
     }
     buildFeatures { buildConfig true }
-    androidResources { noCompress += ['html','webp'] }
+    androidResources { noCompress += ['html','webp','woff2'] }
 }
 
 dependencies {
@@ -67,10 +67,10 @@ def prepareVela = tasks.register('prepareVela', Exec) {
     inputs.files(
         fileTree('rust') { exclude 'target/**' },
         fileTree('../browser/src'), fileTree('src/main/assets'),
-        fileTree('../browser/ui') { exclude 'vela.html' },
+        fileTree('../browser/ui') { exclude 'vela.html', 'vela-windows.html', 'theme/**' },
         fileTree('../src'), fileTree('../assets'),
         file('../package.json'), file('../package-lock.json'),
-        file('../scripts/android.mjs'), file('../build.mjs')
+        file('../scripts/android.mjs'), file('../scripts/ui-assets.mjs'), file('../build.mjs')
     )
     inputs.property('abis',System.getenv('VELA_ABIS') ?: 'all')
     outputs.dir(generated)

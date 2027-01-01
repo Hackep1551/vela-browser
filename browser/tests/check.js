@@ -101,6 +101,22 @@ async function check(
       return;
     }
     await wait(() => $('#query') && $('.horizontal'), 'new tab');
+    if (!online && !tor && !proxy && !search && !extensions) {
+      await document.fonts.ready;
+      const fonts = await document.fonts.load('500 15px inter', 'Vela Браузер');
+      assert(fonts.length > 0, 'local interface fonts');
+      const art = new Image();
+      const wall = document.body.style.getPropertyValue('--north').trim();
+      assert(wall.startsWith('url("') && wall.endsWith('")'), 'local background URL');
+      art.src = wall.slice(5, -2);
+      assert(
+        windows ? art.src.startsWith('data:image/webp;base64,') : art.src.endsWith('/theme/north.webp'),
+        'local background source'
+      );
+      await art.decode();
+      assert(art.naturalWidth > 1000, 'local background');
+      send('local theme and fonts ok');
+    }
     assert(count() === 0 && !$('.foot,.sets,.quick'), 'empty start');
     click('new');
     assert(count() === 1 && !!selected(), 'visible tab on plus');
@@ -257,6 +273,10 @@ async function check(
     click('pairTab:' + second);
     await wait(() => !$('#drawer[open]') && !$('#pair').hidden, 'split panes');
     await checked('pair-active', 3300);
+    if (windows) {
+      await checked('memory-low', 1800);
+      await checked('memory-normal', 1800);
+    }
     click('swapPanes');
     await checked('pair-active', 1800);
     click('expandPane:' + first);

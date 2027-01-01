@@ -1,6 +1,10 @@
 import { realPage } from './model.js';
 
 export const limits = { bookmarks: 6000, history: 2000 };
+// A visit's original timestamp is part of its identity. A small clock skew must
+// not turn a retry into a new visit. Treat implausible future dates as undated.
+export const visitStamp = (stamp) =>
+  Number.isSafeInteger(stamp) && stamp > 0 && stamp <= Date.now() + 86400000 ? stamp : 0;
 const tooLarge = 'Файл слишком большой. Сократите список и повторите попытку.';
 const badFile = 'Выберите экспорт закладок в HTML или JSON либо историю Chrome в JSON.';
 

@@ -147,17 +147,49 @@ export function dragEnd(e) {
 }
 for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) sheet.addEventListener(ev, dragEnd);
 
+// Read bounds together, before starting any animation. Reading each tab after
+// animating its neighbor forces a style update for every tab in the strip.
+const movingTabs = new Set();
+function stopMoves() {
+  for (const animation of movingTabs) animation.cancel();
+  movingTabs.clear();
+}
+function tabMove(el, frames, duration) {
+  const animation = animate(el, frames, duration);
+  if (!animation) return;
+  movingTabs.add(animation);
+  animation.onfinish = animation.oncancel = () => movingTabs.delete(animation);
+}
 export function measureTabs() {
+  const list = $('.tablist');
+  if (!list || s.android || calm()) return;
   const boxes = new Map();
-  for (const t of $$('.tab')) boxes.set(t.dataset.id, t.getBoundingClientRect());
+  for (const t of list.children) boxes.set(t.dataset.id, t.getBoundingClientRect());
+  // Capture the position in flight before measuring the next layout.
+  stopMoves();
   return boxes;
 }
 export function moveTabs(boxes) {
-  if (calm() || !boxes?.size) return;
-  for (const el of $$('.tab')) {
+  if (!boxes?.size || calm()) return;
+  const list = $('.tablist');
+  const clip = list.getBoundingClientRect();
+  if (!clip.width || !clip.height) return;
+  const moves = [];
+  for (const el of list.children) {
+    const now = el.getBoundingClientRect();
+    if (now.left >= clip.right || now.right <= clip.left || now.top >= clip.bottom || now.bottom <= clip.top)
+      continue;
     const prev = boxes.get(el.dataset.id);
-    if (!prev) {
-      animate(
+    if (!prev) moves.push({ el });
+    else {
+      const x = prev.left - now.left,
+        y = prev.top - now.top;
+      if ((x || y) && Math.abs(x) < 460 && Math.abs(y) < 320) moves.push({ el, x, y });
+    }
+  }
+  for (const { el, x, y } of moves) {
+    if (x === undefined)
+      tabMove(
         el,
         [
           { opacity: 0, transform: 'scale(.95)' },
@@ -165,13 +197,8 @@ export function moveTabs(boxes) {
         ],
         170
       );
-      continue;
-    }
-    const now = el.getBoundingClientRect(),
-      x = prev.left - now.left,
-      y = prev.top - now.top;
-    if ((x || y) && Math.abs(x) < 460 && Math.abs(y) < 320)
-      animate(el, [{ transform: `translate3d(${x}px,${y}px,0)` }, { transform: 'translate3d(0,0,0)' }], 220);
+    else
+      tabMove(el, [{ transform: `translate3d(${x}px,${y}px,0)` }, { transform: 'translate3d(0,0,0)' }], 220);
   }
 }
 

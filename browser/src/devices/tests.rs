@@ -96,6 +96,7 @@ async fn roundtrip(local: bool) -> Result<()> {
             Packet::Batch { seq: 1, .. }
         ));
     }
+    client.network_change().await;
     write(&mut b.out, &Packet::Ping).await?;
     assert!(matches!(
         read::<Packet>(&mut a.input, 400).await?,
@@ -111,6 +112,30 @@ async fn roundtrip(local: bool) -> Result<()> {
     server.close().await;
     Ok(())
 }
+#[tokio::test]
+async fn edits_do_not_interrupt_reconnection_or_hide_a_network_change() {
+    use super::session::{Control, reconnect_action};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    for cmd in [
+        Control::Changed,
+        Control::Pages,
+        Control::NetworkReady,
+        Control::Refresh,
+    ] {
+        assert!(tx.try_send(cmd).is_ok());
+    }
+    drop(tx);
+    assert!(matches!(
+        reconnect_action(&mut rx).await,
+        Some(Control::NetworkReady)
+    ));
+    assert!(matches!(
+        reconnect_action(&mut rx).await,
+        Some(Control::Refresh)
+    ));
+    assert!(reconnect_action(&mut rx).await.is_none());
+}
+
 #[tokio::test]
 async fn local_pair() {
     tokio::time::timeout(Duration::from_secs(15), roundtrip(true))

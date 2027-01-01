@@ -33,7 +33,21 @@ pub(super) enum Control {
     Changed,
     Pages,
     Refresh,
+    NetworkReady,
 }
+
+// An ordinary edit must not cancel an in-flight connection or restart the
+// backoff. A fresh session already reads the latest local data.
+pub(super) async fn reconnect_action(rx: &mut mpsc::Receiver<Control>) -> Option<Control> {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Control::Changed | Control::Pages | Control::Confirm(_) => continue,
+            other => return Some(other),
+        }
+    }
+    None
+}
+
 pub(super) struct Worker {
     storage: Storage,
     wallet: Wallet,
@@ -121,15 +135,20 @@ impl Worker {
         };
         let mut ledger = Receipts::new(self.storage.book(), &profile.journal)?;
         let mut delay = 1;
+        let mut announce = true;
         loop {
             if let Some(conn) = channel.take() {
                 delay = 1;
+                announce = true;
                 let result = self.online(&mut profile, conn, &mut ledger).await;
                 if result == Err(STORE_ERROR) {
                     return result;
                 }
             }
-            self.offline(&profile);
+            if announce {
+                self.offline(&profile);
+                announce = false;
+            }
             let wait_secs = delay;
             let mut waiting = Box::pin(async {
                 if wait_secs > 1 {
@@ -139,14 +158,24 @@ impl Worker {
             });
             let event = tokio::select! {
                 connected=&mut waiting=>Some(connected),
-                cmd=self.rx.recv()=>{drop(waiting);match cmd{
-                    None=>return Ok(()),
-                    Some(Control::Settings(options))=>{
-                        if profile.options!=options{profile.options=options;self.storage.save(&profile)?;}
+                cmd = reconnect_action(&mut self.rx) => {
+                    drop(waiting);
+                    match cmd {
+                        None => return Ok(()),
+                        Some(Control::Settings(options)) if profile.options != options => {
+                            profile.options = options;
+                            self.storage.save(&profile)?;
+                            announce = true;
+                        }
+                        Some(Control::NetworkReady) => {
+                            ep.network_change().await;
+                            delay = 1;
+                        }
+                        Some(Control::Refresh) => delay = 1,
+                        _ => {}
                     }
-                    Some(Control::Refresh)=>delay=1,
-                    _=>{}
-                }None}
+                    None
+                }
             };
             if let Some(result) = event {
                 match result {
@@ -515,6 +544,14 @@ impl Worker {
                 biased;
                 cmd=self.rx.recv()=>{
                     let Some(cmd)=cmd else{return Ok(())};
+                    if matches!(cmd, Control::NetworkReady) {
+                        // Let iroh migrate a live connection without collecting the profile again.
+                        if let Some(ep) = &self.endpoint {
+                            ep.network_change().await;
+                        }
+                        wire::write(out, &Packet::Ping).await?;
+                        continue;
+                    }
                     let immediate=matches!(cmd,Control::Refresh|Control::Settings(_));
                     if matches!(cmd,Control::Pages) {
                         if live.other.is_some() && dirty.is_none(){dirty=Some(Instant::now()+Duration::from_millis(1200));}

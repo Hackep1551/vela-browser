@@ -3,7 +3,10 @@ import { active, current, internal, privateMode, realPage, space, state as s, ta
 
 export const paneEligible = (t) => !!t && !t.priv && !t.empty && !t.error && !internal(current(t));
 const origin = (t) => new URL(current(t).url).host;
-export const splitCandidates = () => space().tabs.filter((t) => t !== active() && paneEligible(t));
+export function splitCandidates() {
+  const selected = active();
+  return space().tabs.filter((t) => t !== selected && paneEligible(t));
+}
 export function createPanes({ api, open, send, schedule, canAdd, save }) {
   const make = (id, html) => {
     const el = document.createElement('div');

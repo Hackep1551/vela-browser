@@ -21,6 +21,7 @@ mod shield;
 #[cfg(any(windows, target_os = "linux", test))]
 mod shortcuts;
 mod suggestions;
+mod ui;
 mod updates;
 #[cfg(not(windows))]
 mod user_scripts;
@@ -32,16 +33,14 @@ mod windows_host;
 use browser::{Browser, Message, send};
 use checks::Check;
 use protocol::{START, internal};
-use std::{borrow::Cow, error::Error, path::PathBuf, time::Instant};
+use std::{error::Error, path::PathBuf, time::Instant};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, WindowBuilder},
 };
-use wry::{WebContext, WebViewBuilder, http::Response};
-
-const DOCUMENT: &[u8] = include_bytes!("../ui/vela.html");
+use wry::{WebContext, WebViewBuilder};
 
 fn main() {
     if let Err(err) = run() {
@@ -150,17 +149,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .with_focused(true)
         .with_hotkeys_zoom(false)
         .with_general_autofill_enabled(false)
-        .with_custom_protocol("vela".into(), |_id, req| {
-            let root = req.uri().path() == "/" && req.method() == wry::http::Method::GET;
-            let body: &'static [u8] = if root { DOCUMENT } else { &[] };
-            Response::builder()
-                .status(if root { 200 } else { 404 })
-                .header("Content-Type", "text/html; charset=utf-8")
-                .header("Cache-Control", "no-store")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(Cow::Borrowed(body))
-                .expect("static browser UI")
-        })
+        .with_custom_protocol("vela".into(), |_id, req| ui::respond(&req))
         .with_navigation_handler(|url| internal(&url) || url == "about:blank")
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)

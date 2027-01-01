@@ -20,6 +20,9 @@ export const sites = {
   reddit: ['Reddit', 'www.reddit.com'],
   wikipedia: ['Википедия', 'ru.wikipedia.org'],
 };
+const siteByHost = new Map(
+  Object.entries(sites).map(([id, [, address]]) => [address.split('/')[0].replace(/^www\./, ''), id])
+);
 export const engines = {
   google: ['Google', 'https://www.google.com/search?q='],
   yandex: ['Яндекс', 'https://ya.ru/search/?text='],
@@ -138,7 +141,7 @@ export const visibleTabs = (sp = space()) => sp.tabs.filter((t) => !t.empty);
 export const active = () => space().tabs.find((t) => t.uid === space().active);
 export const current = (t = active()) => t.stack[t.idx];
 export const privateMode = () => active().priv;
-export const isBookmarked = () => state.bookmarks.some((p) => p.url === current().url);
+export const isBookmarked = (url = current().url) => state.bookmarks.some((p) => p.url === url);
 export function createSpace(name, items = ['home'], ico = 'Folder') {
   const tabs = items.length === 1 && items[0] === 'home' ? [emptyTab()] : items.map((id) => tab(page(id)));
   state.spaces.push({ name, ico, tabs, active: tabs[0].uid });
@@ -255,8 +258,7 @@ export function realPage(raw, title = '', allowOnion = false) {
     )
       return null;
     const root = u.hostname.replace(/^www\./, '');
-    const id =
-      Object.keys(sites).find((key) => sites[key][1].split('/')[0].replace(/^www\./, '') === root) || 'web';
+    const id = siteByHost.get(root) || 'web';
     return {
       id,
       url: u.href,

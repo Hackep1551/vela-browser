@@ -8,7 +8,7 @@
     "browser": "node scripts/browser.mjs",
     "browser:test": "node scripts/browser.mjs --check",
     "test": "node --test tests/*.test.mjs",
-    "test:ui": "node build.mjs && node tests/navigation-ui.mjs && node tests/workspace-ui.mjs && node tests/assistant-ui.mjs && node tests/plan-ui.mjs && node tests/updates-ui.mjs && node tests/wallet-ui.mjs && node tests/android-ui.mjs && node tests/store-ui.mjs"
+    "test:ui": "node build.mjs && node tests/resources-ui.mjs && node tests/navigation-ui.mjs && node tests/workspace-ui.mjs && node tests/device-load-ui.mjs && node tests/assistant-ui.mjs && node tests/plan-ui.mjs && node tests/updates-ui.mjs && node tests/wallet-ui.mjs && node tests/android-ui.mjs && node tests/store-ui.mjs"
   },
   "type": "module",
   "devDependencies": {

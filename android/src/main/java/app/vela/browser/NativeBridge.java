@@ -21,7 +21,7 @@ final class NativeBridge {
     static {
         System.loadLibrary("vela");
     }
-    static final int COMMAND = 0, RESULT = 1, NAVIGATION = 2, SUSPEND = 3, RESUME = 4, DRAIN = 5;
+    static final int COMMAND = 0, RESULT = 1, NAVIGATION = 2, SUSPEND = 3, RESUME = 4, DRAIN = 5, NETWORK_READY = 6;
     private final File directory;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean scheduled = new AtomicBoolean();

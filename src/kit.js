@@ -79,12 +79,19 @@ export function fav(id, size = 18) {
     `<path fill="${['github', 'rust', 'unsplash', 'vercel', 'mdnwebdocs', 'wikipedia'].includes(id) ? 'currentColor' : item[1]}" d="${item[0]}"/>`;
   return `<svg class="fav f-${id}" viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">${content}</svg>`;
 }
-export const dateText = (d = new Date()) =>
-  d
-    .toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })
-    .replace(/^./, (c) => c.toUpperCase());
-export const clock = (d = new Date()) =>
-  d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', hour12: false });
+let lastDay, dayLabel;
+export function dateText(d = new Date()) {
+  const day = d.toDateString();
+  if (lastDay !== day) {
+    lastDay = day;
+    dayLabel = d
+      .toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })
+      .replace(/^./, (c) => c.toUpperCase());
+  }
+  return dayLabel;
+}
+const twoDigits = (value) => String(value).padStart(2, '0');
+export const clock = (d = new Date()) => twoDigits(d.getHours()) + ':' + twoDigits(d.getMinutes());
 export const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 export const mod = mac ? '⌘' : 'Ctrl';
 export const countTabs = (n) =>

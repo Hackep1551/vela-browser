@@ -1,6 +1,7 @@
 // Called by Gradle before the Android resources are merged.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { installThemeFiles } from './ui-assets.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,7 +27,7 @@ const run = (cmd, args, env = process.env) => {
   if (result.status !== 0) process.exit(result.status || 1);
 };
 run(process.execPath, ['build.mjs']);
-fs.mkdirSync(path.join(out, 'assets'), { recursive: true });
+installThemeFiles(path.join(out, 'assets'));
 fs.copyFileSync('browser/ui/vela.html', path.join(out, 'assets/vela.html'));
 fs.copyFileSync('dist/Third-party.txt', path.join(out, 'assets/Third-party.txt'));
 const requested = process.env.VELA_ABIS?.split(',') || Object.keys(abis);

@@ -55,6 +55,9 @@
   border: 2px solid var(--stroke);
   border-top-color: var(--accent);
   border-right-color: var(--accent);
+}
+.long-load .tab.selected .load-ring,
+.store-title .load-ring {
   animation: rotating 0.76s linear infinite;
 }
 .compact #side .tabselect .load-ring {
@@ -77,10 +80,10 @@
   pointer-events: none;
   transition: opacity 0.2s;
 }
-.load-line.running {
+.long-load .load-line.running {
   opacity: 1;
 }
-.load-line.running:before {
+.long-load .load-line.running:before {
   content: '';
   position: absolute;
   inset: 0;

@@ -34,6 +34,7 @@ pub enum Request {
         options: Options,
     },
     Refresh,
+    NetworkReady,
     Changed,
     Forget,
     Pages {
@@ -262,6 +263,7 @@ impl Hub {
                 }
                 self.command(Control::Refresh);
             }
+            Request::NetworkReady if self.paired => self.command(Control::NetworkReady),
             Request::Changed => self.command(Control::Pages),
             Request::Pages { call, pages, last } => {
                 if let Some((n, snapshot, _)) = &mut self.collecting
