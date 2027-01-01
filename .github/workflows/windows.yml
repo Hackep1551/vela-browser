@@ -1,0 +1,35 @@
+name: Windows x64 build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run browser
+      - run: Rename-Item Vela.exe Vela-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vela-windows-x64
+          path: Vela-windows-x64.exe
+          if-no-files-found: error
+      - run: cargo test --manifest-path browser/Cargo.toml --release --locked
+      - name: Check WebView2 with an isolated profile
+        run: |
+          $p = Start-Process .\Vela-windows-x64.exe -ArgumentList '--check' -PassThru
+          if (-not $p.WaitForExit(120000)) { throw 'Browser check timed out' }
+          $log = Join-Path $env:TEMP "Vela-Check-$($p.Id).txt"
+          if (Test-Path $log) { Get-Content $log }
+          exit $p.ExitCode
