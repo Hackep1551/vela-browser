@@ -49,6 +49,21 @@ function safeItem(source) {
   if (typeof source.time === 'string') p.time = source.time.slice(0, 14);
   return p;
 }
+// A full profile can contain 8,000 URLs. Validate each collection on first
+// use, including a save, so opening the window needn't wait for the library.
+function restoreLibrary(key, items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const replace = (value) => {
+    Object.defineProperty(s, key, { value, writable: true, enumerable: true, configurable: true });
+    return value;
+  };
+  Object.defineProperty(s, key, {
+    configurable: true,
+    enumerable: true,
+    set: replace,
+    get: () => replace(list(items, limits[key]).map(safeItem).filter((p) => p && (key !== 'history' || !transientPage(p)))),
+  });
+}
 function readProfile() {
   Object.assign(s, { windows: false, downloads: [], version: '', clearing: false });
   Object.assign(s.settings, { savePasswords: true, saveCards: true, restoreSession: false });
@@ -61,12 +76,10 @@ function readProfile() {
   // v0.3 wrote false even before a choice. v0.4 asks for consent at each new login.
   s.settings.savePasswords = data.passwordChoice !== 1 || data.savePasswords !== false;
   s.settings.saveCards = data.saveCards !== false;
-  s.history = list(data.history, limits.history)
-    .map(safeItem)
-    .filter((p) => p && !transientPage(p));
+  restoreLibrary('history', data.history);
   if (Array.isArray(data.queries)) for (const query of list(data.queries, 100)) rememberQuery(query, true);
   else for (const entry of s.history) rememberQuery(searchTerm(entry.url), true);
-  s.bookmarks = list(data.bookmarks, limits.bookmarks).map(safeItem).filter(Boolean);
+  restoreLibrary('bookmarks', data.bookmarks);
   if (Array.isArray(data.quick))
     s.quick = list(data.quick, 8)
       .map(safeItem)
@@ -362,6 +375,8 @@ export function createBrowser(api) {
   document.addEventListener('submit', save);
   document.addEventListener('change', (e) => {
     if (['savePasswords', 'saveCards'].includes(e.target.dataset.pref)) wallet.preferences();
+    if (s.windows && e.target.dataset.pref === 'darkSites')
+      send('darkSites', { enabled: e.target.checked });
     save();
   });
   function queueTab(t) {
@@ -757,6 +772,7 @@ export function createBrowser(api) {
         sessionReady = true;
         s.version = msg.version;
         s.windows = msg.windows;
+        if (s.windows) send('darkSites', { enabled: s.settings.darkSites });
         if (s.windows && !msg.protected) prepareOnIntent();
         s.frame = !!msg.frame;
         s.mac = !!msg.mac;

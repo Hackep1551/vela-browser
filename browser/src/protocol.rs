@@ -189,6 +189,10 @@ pub enum Command {
     Ready {},
     #[cfg(windows)]
     PreparePage {},
+    #[cfg(windows)]
+    DarkSites {
+        enabled: bool,
+    },
     Flushed {},
     #[cfg(not(target_os = "android"))]
     Window {

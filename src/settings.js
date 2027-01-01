@@ -1,6 +1,6 @@
 import { $, $$, esc, fav, icon, themes, layouts, starts } from './kit.js';
 import { engines, groups, space, state as s } from './model.js';
-import { link, toggle } from './panels.js';
+import { darkSitesToggle, link, toggle } from './panels.js';
 import { calm } from './motion.js';
 
 const providers = () =>
@@ -46,6 +46,7 @@ export function settingsPage() {
       'Palette',
       [
         `<button data-do="appearance" class="option settings-look"><span class="wallimage ${s.theme}"></span><span>${themes[s.theme].title}<small>${s.android ? starts[s.start][0] : 'Вкладки ' + layouts[s.layout][0].toLowerCase() + ' · ' + starts[s.start][0]}</small></span>${icon('ChevronRight', 16)}</button>`,
+        darkSitesToggle(),
         toggle('smooth', 'Плавные переходы', 'С учётом настроек движения системы'),
         link(
           'shortcuts',

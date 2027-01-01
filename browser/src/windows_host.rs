@@ -50,6 +50,12 @@ pub fn theme(window: &tao::window::Window, skin: crate::protocol::Skin, top: boo
     }
 }
 
+pub fn retry_startup(err: &wry::Error) -> bool {
+    use windows::Win32::Foundation::{E_ABORT, E_ACCESSDENIED, ERROR_INVALID_STATE};
+    matches!(err, wry::Error::WebView2Error(webview2_com::Error::WindowsError(e))
+        if ![ERROR_INVALID_STATE.to_hresult(), E_ABORT, E_ACCESSDENIED].contains(&e.code()))
+}
+
 pub fn startup_error() {
     unsafe {
         let _ = MessageBoxW(
@@ -113,6 +119,13 @@ pub fn shortcuts(view: &WebView, key: u64, tx: &Tx) -> Result<()> {
                     shortcut(vk, pressed(VK_CONTROL), pressed(VK_MENU), pressed(VK_SHIFT))
                 {
                     args.SetHandled(true)?;
+                    if command == "fullscreen" {
+                        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        args.PhysicalKeyStatus(&mut status)?;
+                        if status.WasKeyDown.as_bool() {
+                            return Ok(());
+                        }
+                    }
                     send(&sender, Message::Page(key, Signal::Key(command)));
                 }
                 Ok(())
@@ -157,6 +170,21 @@ pub fn attach(
         }
         let mut tok = 0;
         shortcuts(view, key, tx)?;
+        let sender = tx.clone();
+        core.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |view, _| {
+                if let Some(view) = view {
+                    let mut active = BOOL::default();
+                    view.ContainsFullScreenElement(&mut active)?;
+                    send(
+                        &sender,
+                        Message::Page(key, Signal::Fullscreen(active.as_bool())),
+                    );
+                }
+                Ok(())
+            })),
+            &mut tok,
+        )?;
         let sender = tx.clone();
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
@@ -308,6 +336,29 @@ pub fn attach(
     Ok(())
 }
 
+// Prefer the site's own dark palette. Chromium also adapts light-only
+// content at paint time, without injecting CSS or inverting video frames.
+pub fn dark_sites(view: &WebView, enabled: bool) {
+    let _ = view.set_theme(if enabled {
+        wry::Theme::Dark
+    } else {
+        wry::Theme::Auto
+    });
+    let params = if enabled {
+        w!(r#"{"enabled":true}"#)
+    } else {
+        w!("{}")
+    };
+    unsafe {
+        // Older runtimes may only support the profile preference above.
+        let _ = view.webview().CallDevToolsProtocolMethod(
+            w!("Emulation.setAutoDarkModeOverride"),
+            params,
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        );
+    }
+}
+
 pub fn inactive(view: &WebView, idle: bool) {
     unsafe {
         if let Ok(engine) = view.webview().cast::<ICoreWebView2_19>() {
@@ -379,6 +430,19 @@ pub fn clear_data(view: &WebView, tx: &Tx, logins: bool) -> Result<()> {
                 })),
             )
     }
+}
+
+// Use the physical client size directly, including on fractional DPI displays.
+pub fn fill_window(view: &WebView, window: &tao::window::Window) -> bool {
+    let size = window.inner_size();
+    if size.width == 0 || size.height == 0 {
+        return true; // Minimized. Restore will deliver the new client size.
+    }
+    let bounds = wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
+    };
+    view.set_bounds(bounds).is_ok() && clip(view, &Layout::default(), window.scale_factor())
 }
 
 // A native child normally covers DOM popovers. Clip just those portions so the

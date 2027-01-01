@@ -7,6 +7,8 @@ mod devices;
 mod engine;
 mod extensions;
 mod forms;
+#[cfg(any(windows, test))]
+mod fullscreen;
 mod guide;
 mod installer;
 #[cfg(target_os = "linux")]
@@ -77,6 +79,53 @@ fn data_root() -> Result<PathBuf, Box<dyn Error>> {
         .join("VelaBrowser"))
 }
 
+fn build_interface(
+    host: &engine::Host,
+    root: &std::path::Path,
+    tx: browser::Tx,
+) -> wry::Result<(wry::WebView, WebContext)> {
+    let mut interface = WebContext::new(Some(root.join("Interface")));
+    let builder = WebViewBuilder::new_with_web_context(&mut interface)
+        .with_background_color((16, 25, 37, 255))
+        .with_devtools(false)
+        .with_focused(true)
+        .with_hotkeys_zoom(false)
+        .with_general_autofill_enabled(false)
+        .with_custom_protocol("vela".into(), |_id, req| {
+            let root = req.uri().path() == "/" && req.method() == wry::http::Method::GET;
+            let body: &'static [u8] = if root { DOCUMENT } else { &[] };
+            Response::builder()
+                .status(if root { 200 } else { 404 })
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Cow::Borrowed(body))
+                .expect("static browser UI")
+        })
+        .with_navigation_handler(|url| internal(&url) || url == "about:blank")
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
+        .with_ipc_handler(move |req| {
+            if internal(&req.uri().to_string())
+                && let Some(cmd) = protocol::parse(req.body())
+            {
+                send(&tx, Message::Command(cmd));
+            }
+        })
+        .with_url(START);
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder
+            .with_browser_accelerator_keys(false)
+            .with_default_context_menus(false)
+            .with_https_scheme(true)
+    };
+    let ui = host.build(builder.with_bounds(host.full().rect()))?;
+    Ok((ui, interface))
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     platform_update::finish(&args);
@@ -142,46 +191,28 @@ fn run() -> Result<(), Box<dyn Error>> {
         .with_min_inner_size(LogicalSize::new(540., 420.))
         .build(&event_loop)?;
     let host = engine::Host::new(window);
-    let tx = proxy.clone();
-    let mut interface = WebContext::new(Some(root.join("Interface")));
-    let builder = WebViewBuilder::new_with_web_context(&mut interface)
-        .with_background_color((16, 25, 37, 255))
-        .with_devtools(false)
-        .with_focused(true)
-        .with_hotkeys_zoom(false)
-        .with_general_autofill_enabled(false)
-        .with_custom_protocol("vela".into(), |_id, req| {
-            let root = req.uri().path() == "/" && req.method() == wry::http::Method::GET;
-            let body: &'static [u8] = if root { DOCUMENT } else { &[] };
-            Response::builder()
-                .status(if root { 200 } else { 404 })
-                .header("Content-Type", "text/html; charset=utf-8")
-                .header("Cache-Control", "no-store")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(Cow::Borrowed(body))
-                .expect("static browser UI")
-        })
-        .with_navigation_handler(|url| internal(&url) || url == "about:blank")
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_download_started_handler(|_, _| false)
-        .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_ipc_handler(move |req| {
-            if internal(&req.uri().to_string())
-                && let Some(cmd) = protocol::parse(req.body())
-            {
-                send(&tx, Message::Command(cmd));
-            }
-        })
-        .with_url(START);
+    // Read saved settings and extension manifests while WebView2 starts.
+    // COM and all native window operations stay on the main thread.
+    let testing = check.is_some();
     #[cfg(windows)]
-    let builder = {
-        use wry::WebViewBuilderExtWindows;
-        builder
-            .with_browser_accelerator_keys(false)
-            .with_default_context_menus(false)
-            .with_https_scheme(true)
+    let profile_task = {
+        let path = root.clone();
+        std::thread::Builder::new()
+            .name("vela-profile".into())
+            .spawn(move || browser::Profile::load(path, testing))
+            .ok()
     };
-    let ui = host.build(builder.with_bounds(host.full().rect()))?;
+    let interface = build_interface(&host, &root, proxy.clone());
+    #[cfg(windows)]
+    let interface = match interface {
+        Err(err) if windows_host::retry_startup(&err) => {
+            // A previous WebView2 process may still be releasing the profile.
+            // Recreate the environment once, never change the user's data directory.
+            build_interface(&host, &root, proxy.clone())
+        }
+        result => result,
+    };
+    let (ui, interface) = interface?;
     #[cfg(windows)]
     {
         // The local connection form is never eligible for browser password saving.
@@ -190,8 +221,21 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     #[cfg(target_os = "linux")]
     linux_host::shortcuts(&ui, 0, &proxy);
-    let mut browser = Browser::new(host, ui, interface, root, proxy, url, check.is_some());
+    #[cfg(windows)]
+    let profile = match profile_task {
+        Some(task) => task.join().map_err(|_| "Profile initialization failed")?,
+        None => browser::Profile::load(root, testing),
+    };
+    #[cfg(not(windows))]
+    let profile = browser::Profile::load(root, testing);
+    let mut browser = Browser::new(host, ui, interface, profile, proxy, url);
     let mut closing = None;
+    // The top-level window stays hidden until the local shell sends Ready.
+    // Retry a stalled first navigation once, without reloading an active session.
+    let mut startup = (cfg!(windows) && check.is_none())
+        .then(|| Instant::now() + std::time::Duration::from_secs(5));
+    #[cfg(windows)]
+    let mut retried = false;
     event_loop.run(move |event, _target, flow| {
         #[cfg(target_os = "macos")]
         let _keep_menu_target = &menu;
@@ -202,9 +246,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             *flow = ControlFlow::Exit;
             return;
         }
+        #[cfg(windows)]
+        if matches!(event, Event::MainEventsCleared)
+            && closing.is_none()
+            && startup.is_some_and(|end| Instant::now() >= end)
+        {
+            if retried || browser.ui.reload().is_err() {
+                *flow = ControlFlow::ExitWithCode(1);
+                windows_host::startup_error();
+                return;
+            }
+            retried = true;
+            startup = Some(Instant::now() + std::time::Duration::from_secs(10));
+        }
         let route_deadline = browser.check_routes();
         *flow = closing
             .into_iter()
+            .chain(startup)
             .chain(route_deadline)
             .chain(check.as_ref().map(|c| c.deadline))
             .min()
@@ -240,6 +298,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                startup = None;
                 if closing.is_some() || check.is_some() {
                     *flow = ControlFlow::Exit;
                 } else {
@@ -267,6 +326,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             Event::UserEvent(Message::Command(protocol::Command::Ready {})) => {
+                startup = None;
                 browser.ready();
                 if let Some(check) = check.as_mut() {
                     check.start(&browser);

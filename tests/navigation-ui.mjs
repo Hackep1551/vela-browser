@@ -77,6 +77,20 @@ await page.addInitScript(() => {
 try {
   await page.goto(target);
   await entered();
+  assert.deepEqual(await last('darkSites'), { cmd: 'darkSites', enabled: false });
+  await key('F2');
+  const darkSites = $('#drawer [data-pref="darkSites"]');
+  await darkSites.check();
+  assert.deepEqual(await last('darkSites'), { cmd: 'darkSites', enabled: true });
+  assert.equal((await calls('open')).length, 0);
+  await page.reload();
+  await entered();
+  assert.deepEqual(await last('darkSites'), { cmd: 'darkSites', enabled: true });
+  await key('F2');
+  assert.equal(await darkSites.isChecked(), true);
+  await darkSites.uncheck();
+  assert.equal((await last('darkSites')).enabled, false);
+  await closeDrawer();
   assert.equal(await count(), 0);
   assert.equal(await $('.foot,.quick,.theme-pick,.collections,.sets').count(), 0);
   await key('Control+w');
@@ -226,6 +240,24 @@ try {
   await action('frame:maximize');
   await incoming({ kind: 'maximized', value: true });
   assert.equal(await $('[data-do="frame:maximize"]').getAttribute('aria-label'), 'Восстановить');
+  // A settings change before opening the library must preserve valid items
+  // and still reject unsupported URLs and temporary sign-in pages.
+  await incoming({ kind: 'closing' });
+  await page.evaluate(() => {
+    localStorage.setItem('vela-browser.v1', JSON.stringify({
+      queries: [],
+      bookmarks: [{ url: 'https://example.org/kept' }, { url: 'file:///local' }],
+      history: [{ url: 'https://example.org/read' }, { url: 'https://auth.openai.com/authorize' }],
+    }));
+  });
+  await page.reload();
+  await entered();
+  await key('Control+,');
+  await $('#prefs-look [data-pref="darkSites"]').check();
+  await incoming({ kind: 'closing' });
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('vela-browser.v1')));
+  assert.deepEqual(saved.bookmarks.map((p) => p.url), ['https://example.org/kept']);
+  assert.deepEqual(saved.history.map((p) => p.url), ['https://example.org/read']);
   assert.deepEqual(errors, []);
   console.log(
     'Navigation · menus, empty strip, settings, search history, suggestions, Tor and proxy lifetimes OK'

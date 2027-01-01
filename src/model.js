@@ -20,6 +20,9 @@ export const sites = {
   reddit: ['Reddit', 'www.reddit.com'],
   wikipedia: ['Википедия', 'ru.wikipedia.org'],
 };
+const siteByHost = new Map(
+  Object.entries(sites).map(([id, [, address]]) => [address.split('/')[0].replace(/^www\./, ''), id])
+);
 export const engines = {
   google: ['Google', 'https://www.google.com/search?q='],
   yandex: ['Яндекс', 'https://ya.ru/search/?text='],
@@ -84,6 +87,7 @@ export const state = {
     minimal: !direct && saved.minimal === true,
     calm: !direct && saved.calm === true,
     smooth: saved.smooth !== false,
+    darkSites: saved.darkSites === true,
   },
 };
 export function isPreset() {
@@ -110,6 +114,7 @@ export function remember() {
       JSON.stringify({
         engine,
         suggestions,
+        darkSites: state.settings.darkSites,
         shortcuts,
         minimal,
         calm,
@@ -255,8 +260,7 @@ export function realPage(raw, title = '', allowOnion = false) {
     )
       return null;
     const root = u.hostname.replace(/^www\./, '');
-    const id =
-      Object.keys(sites).find((key) => sites[key][1].split('/')[0].replace(/^www\./, '') === root) || 'web';
+    const id = siteByHost.get(root) || 'web';
     return {
       id,
       url: u.href,

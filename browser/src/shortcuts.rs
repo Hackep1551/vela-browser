@@ -41,6 +41,8 @@ pub fn shortcut(key: u32, ctrl: bool, alt: bool, shift: bool) -> Option<&'static
             0x71 => "appearance",
             0x74 => "reload",
             0x75 => "address",
+            #[cfg(any(windows, test))]
+            0x7a if !shift => "fullscreen",
             _ => return None,
         });
     }
@@ -52,6 +54,8 @@ mod tests {
     use super::shortcut;
     #[test]
     fn keys() {
+        assert_eq!(shortcut(0x7a, false, false, false), Some("fullscreen"));
+        assert_eq!(shortcut(0x7a, true, false, false), None);
         assert_eq!(shortcut(0x54, true, false, false), Some("new"));
         assert_eq!(shortcut(0x54, true, false, true), Some("restore"));
         assert_eq!(shortcut(0x4c, true, false, false), Some("address"));

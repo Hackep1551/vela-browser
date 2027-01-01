@@ -1,10 +1,10 @@
-#[cfg(windows)]
-use crate::windows_host;
 use crate::{
     engine::{self, Engines, Host},
     privacy,
     protocol::{Command, Id, Layout, MAX_TABS, Navigation, PageAction, VERSION},
 };
+#[cfg(windows)]
+use crate::{fullscreen::Fullscreen, windows_host};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -54,6 +54,8 @@ pub enum Signal {
     Title(String),
     #[cfg(windows)]
     Icon(String),
+    #[cfg(windows)]
+    Fullscreen(bool),
     Popup(String, bool),
     Preview(String),
     Download(String, bool),
@@ -150,6 +152,27 @@ fn guide_page<'a>(
     })
 }
 
+pub struct Profile {
+    root: PathBuf,
+    testing: bool,
+    extensions: crate::extensions::Manager,
+    assistant: crate::assistant::Assistant,
+}
+
+impl Profile {
+    pub fn load(root: PathBuf, testing: bool) -> Self {
+        Self {
+            extensions: crate::extensions::Manager::new(&root),
+            assistant: crate::assistant::Assistant::new(
+                root.clone(),
+                testing || cfg!(feature = "ui-test"),
+            ),
+            root,
+            testing,
+        }
+    }
+}
+
 pub struct Browser {
     pub ui: WebView,
     #[cfg(windows)]
@@ -174,6 +197,10 @@ pub struct Browser {
     wallet: crate::wallet::Wallet,
     ready: bool,
     maximized: bool,
+    #[cfg(windows)]
+    fullscreen: Option<Fullscreen>,
+    #[cfg(windows)]
+    dark_sites: bool,
     checking_updates: bool,
     updater: crate::installer::Updater,
     pending_update: Option<crate::platform_update::Prepared>,
@@ -186,11 +213,16 @@ impl Browser {
         host: Host,
         ui: WebView,
         interface: WebContext,
-        root: PathBuf,
+        profile: Profile,
         tx: Tx,
         startup: Option<String>,
-        testing: bool,
     ) -> Self {
+        let Profile {
+            root,
+            testing,
+            extensions,
+            assistant,
+        } = profile;
         let wallet =
             crate::wallet::Wallet::new(&root, testing || cfg!(feature = "ui-test"), tx.clone());
         Self {
@@ -206,13 +238,10 @@ impl Browser {
             tx,
             #[cfg(windows)]
             extension_panel: None,
-            extensions: crate::extensions::Manager::new(&root),
+            extensions,
             engines: Engines::new(root.join("Sites")),
             guide: crate::guide::Driver::default(),
-            assistant: crate::assistant::Assistant::new(
-                root.clone(),
-                testing || cfg!(feature = "ui-test"),
-            ),
+            assistant,
             _interface: interface,
             guests: HashMap::new(),
             spare: None,
@@ -226,6 +255,10 @@ impl Browser {
             testing,
             ready: false,
             maximized: false,
+            #[cfg(windows)]
+            fullscreen: None,
+            #[cfg(windows)]
+            dark_sites: false,
             checking_updates: false,
             updater: Default::default(),
             pending_update: None,
@@ -238,6 +271,8 @@ impl Browser {
             self.updater.cancel();
             self.pending_update = None;
             self.guide.reset(None, false);
+            #[cfg(windows)]
+            self.leave_fullscreen();
             self.guests.clear();
             self.suggestions.cancel();
             self.network.stop(None);
@@ -382,6 +417,8 @@ impl Browser {
             }
             scripts
         };
+        #[cfg(windows)]
+        windows_host::dark_sites(&view, self.dark_sites);
         let mut filter = crate::shield::Filter::default();
         if !private {
             filter.apply(&view);
@@ -530,9 +567,106 @@ impl Browser {
             .unwrap_or_else(|| "Vela".to_owned());
         self.host.window.set_title(&text);
     }
+    #[cfg(windows)]
+    fn leave_fullscreen(&mut self) {
+        let Some(mode) = self.fullscreen.take() else {
+            return;
+        };
+        if mode.media
+            && let Some(g) = self.guests.get(&mode.owner)
+        {
+            let _ = g.view.evaluate_script(
+                "if (document.fullscreenElement) document.exitFullscreen().catch(() => {})",
+            );
+        }
+        // The main pane was hidden while the second pane played video.
+        if self.visible != Some(mode.owner) {
+            self.visible = None;
+        }
+        self.host.window.set_fullscreen(None);
+    }
+
+    #[cfg(windows)]
+    fn set_fullscreen(&mut self, next: Option<Fullscreen>) {
+        if next == self.fullscreen {
+            return;
+        }
+        if let Some(mode) = next {
+            if !mode.allowed(&self.placement)
+                || self.visible != self.placement.id
+                || !self.guests.get(&mode.owner).is_some_and(|g| {
+                    g.private == self.placement.private && g.probe.is_none() && g.error.is_none()
+                })
+            {
+                return;
+            }
+            if self.fullscreen.is_none() {
+                let window = &self.host.window;
+                window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(
+                    window.current_monitor(),
+                )));
+                let _ = self.guests[&mode.owner].view.focus();
+            }
+            self.fullscreen = next;
+        } else {
+            self.leave_fullscreen();
+        }
+        self.arrange(self.placement.clone(), true);
+    }
+
+    #[cfg(windows)]
+    fn fullscreen_key(&mut self, id: Id, name: &str) -> bool {
+        if name == "fullscreen" {
+            let next = self.fullscreen.is_none().then_some(Fullscreen {
+                owner: id,
+                manual: true,
+                media: false,
+            });
+            self.set_fullscreen(next);
+            return true;
+        }
+        if name == "escape"
+            && let Some(mode) = self.fullscreen
+        {
+            // Esc leaves the player first when it was opened inside F11.
+            if mode.media && mode.manual {
+                return true; // WebView2 also receives Esc and reports the change.
+            }
+            self.set_fullscreen(None);
+            return true;
+        }
+        false
+    }
+
     fn arrange(&mut self, layout: Layout, force: bool) {
         if !force && layout == self.placement && self.visible == layout.id {
             return;
+        }
+        #[cfg(windows)]
+        if let Some(mode) = self.fullscreen {
+            // Resizing also triggers a shell layout. Retain the latest normal
+            // geometry for exit, but never let it shrink the active player.
+            if mode.allowed(&layout)
+                && self.placement.id == layout.id
+                && self.placement.private == layout.private
+                && self.placement.beside.map(|p| p.id) == layout.beside.map(|p| p.id)
+                && let Some(tab) = self.guests.get(&mode.owner)
+                && windows_host::fill_window(&tab.view, &self.host.window)
+            {
+                for id in [layout.id, layout.beside.map(|p| p.id)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if id != mode.owner
+                        && let Some(other) = self.guests.get(&id)
+                    {
+                        let _ = other.view.set_visible(false);
+                    }
+                }
+                self.placement = layout;
+                return;
+            }
+            self.leave_fullscreen();
         }
         let old = self.visible;
         let was_covered = self.placement.covered;
@@ -672,6 +806,15 @@ impl Browser {
     fn command(&mut self, command: Command) {
         match command {
             #[cfg(windows)]
+            Command::DarkSites { enabled } => {
+                if self.dark_sites != enabled {
+                    self.dark_sites = enabled;
+                    for g in self.guests.values().chain(self.spare.iter()) {
+                        windows_host::dark_sites(&g.view, enabled);
+                    }
+                }
+            }
+            #[cfg(windows)]
             Command::PreparePage {} => {
                 if self.generation == 0
                     && self.spare.is_none()
@@ -757,6 +900,8 @@ impl Browser {
                 }
             }
             Command::Focus {} => {
+                #[cfg(windows)]
+                self.set_fullscreen(None);
                 let _ = self.ui.focus();
             }
             Command::Settings { passwords, cards } => {
@@ -1073,6 +1218,14 @@ impl Browser {
             }
             return;
         }
+        #[cfg(windows)]
+        if self.fullscreen.is_some_and(|mode| mode.owner == id)
+            && matches!(signal, Signal::Starting(_) | Signal::Crashed)
+        {
+            self.set_fullscreen(None);
+        }
+        #[cfg(windows)]
+        let g = self.guests.get_mut(&id).expect("existing tab");
         let mut finished = false;
         match signal {
             Signal::Starting(url) => {
@@ -1108,7 +1261,17 @@ impl Browser {
                 self.push(json!({"kind":"icon","id":id,"src":image}));
                 return;
             }
+            #[cfg(windows)]
+            Signal::Fullscreen(active) => {
+                let next = Fullscreen::media_changed(self.fullscreen, id, active);
+                self.set_fullscreen(next);
+                return;
+            }
             Signal::Key(name) => {
+                #[cfg(windows)]
+                if (shown || beside) && self.fullscreen_key(id, name) {
+                    return;
+                }
                 if shown {
                     self.push(json!({"kind":"key","name":name}));
                 }
@@ -1200,6 +1363,12 @@ impl Browser {
                 }
             }
             Message::Page(0, Signal::Key(name)) => {
+                #[cfg(windows)]
+                if let Some(id) = self.visible
+                    && self.fullscreen_key(id, name)
+                {
+                    return;
+                }
                 self.push(json!({"kind":"key","name":name,"shell":!cfg!(target_os="macos")}))
             }
             Message::Page(key, signal) => self.page(key, signal),

@@ -71,6 +71,8 @@ export function link(cmd, ico, name, sub = '', right = '') {
 export function toggle(key, label, desc = '') {
   return `<label class="option toggle"><span>${label}${desc ? `<small>${desc}</small>` : ''}</span><input type="checkbox" role="switch" data-pref="${key}" ${s.settings[key] ? 'checked' : ''}></label>`;
 }
+export const darkSitesToggle = () =>
+  s.windows ? toggle('darkSites', 'Тёмная тема сайтов', 'Для поиска Google и других страниц') : '';
 const primary = (cmd, txt, sym = '') =>
   `<button class="primary" data-do="${cmd}">${sym ? icon(sym, 17) : ''}${txt}</button>`;
 const secondary = (cmd, txt) => `<button class="second" data-do="${cmd}">${txt}</button>`;
@@ -167,6 +169,7 @@ function customizer() {
  ${styleOptions('start', starts, s.start, 'Новая вкладка')}
  </div>` +
     hr +
+    darkSitesToggle() +
     link('themes', 'GalleryHorizontalEnd', 'Готовые стили') +
     toggle('shortcuts', 'Показывать мои ярлыки') +
     link('shortcuts', 'Pencil', 'Изменить ярлыки') +
