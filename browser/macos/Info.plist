@@ -8,8 +8,8 @@
     <key>CFBundleName</key><string>Vela</string>
     <key>CFBundleDisplayName</key><string>Vela</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.10.0</string>
-    <key>CFBundleVersion</key><string>10</string>
+    <key>CFBundleShortVersionString</key><string>0.11.0</string>
+    <key>CFBundleVersion</key><string>11</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>Камера для видеозвонков на сайтах.</string>
     <key>NSMicrophoneUsageDescription</key><string>Микрофон для звонков на сайтах.</string>
