@@ -194,6 +194,44 @@ fn import_requires_approval_and_is_cancelled_on_lock() {
     assert_eq!(worker.status()["logins"], 1);
 }
 #[test]
+fn encrypted_vault_bundle_round_trip_requires_the_master_password() {
+    let source = Fixture::new();
+    let mut writer = open(&source.0, false);
+    writer.save(account(LOGIN)).unwrap();
+    let exported = writer.request(Request::ExportVault {}).unwrap();
+    let encoded = exported["vault"].as_str().unwrap().to_owned();
+    assert!(!encoded.contains(LOGIN));
+
+    let target = Fixture::new();
+    let mut reader = Worker::new(&target.0, true);
+    assert!(
+        reader
+            .request(Request::ImportVault {
+                data: Sensitive(encoded.clone()),
+                master: Sensitive("wrong password".into()),
+            })
+            .is_err()
+    );
+    assert!(!target.0.join("autofill.vault").exists());
+    let state = reader
+        .request(Request::ImportVault {
+            data: Sensitive(encoded),
+            master: Sensitive(MASTER.into()),
+        })
+        .unwrap();
+    assert_eq!(state["logins"], 1);
+    let rows = reader
+        .request(Request::List {
+            kind: Kind::Login,
+            origin: None,
+            query: None,
+            offset: None,
+        })
+        .unwrap();
+    assert_eq!(rows["count"], 1);
+}
+
+#[test]
 fn reject_bad_cards_and_forbid_security_codes() {
     assert!(!valid_card("0000000000000000", "00/25"));
     assert!(!valid_card(PAN, "13/30"));

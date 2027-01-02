@@ -2,6 +2,10 @@ import { $, esc, icon } from './kit.js';
 import { state as s, active, current, privateMode, realPage } from './model.js';
 import { readPageFile, uploadCSV, planImport, applyImport } from './transfer.js';
 
+const profileKey = 'vela-browser.v1';
+const bundleLimit = 24 * 1024 * 1024;
+const bundleIterations = 120000;
+
 const button = (cmd, label, sym = '', cls = '', attrs = '') =>
   `<button type="button" class="w-btn ${cls}" data-wallet="${cmd}" ${attrs}>${sym ? icon(sym, 16) : ''}${esc(label)}</button>`;
 const small = (cmd, label, sym) =>
@@ -52,7 +56,8 @@ export function createWallet({ send, schedule, api, saveProfile }) {
     committing = false,
     onAction,
     onSubmit,
-    onFile;
+    onFile,
+    onBundleFile;
   const waiting = new Map();
   const requestForm = (op, props) => send('form', { request: { op, ...props } });
   const call = (op, props = {}) =>
@@ -220,15 +225,16 @@ export function createWallet({ send, schedule, api, saveProfile }) {
     dialog.close();
     dialog.replaceChildren();
     dialog.removeAttribute('aria-busy');
-    manager = onSubmit = onAction = onFile = null;
+    manager = onSubmit = onAction = onFile = onBundleFile = null;
     busy = false;
     schedule();
   }
-  function draw(title, body, { action, submit: submitHandler, file, back, icon: ico = 'LockKeyhole' } = {}) {
+  function draw(title, body, { action, submit: submitHandler, file, bundleFile, back, icon: ico = 'LockKeyhole' } = {}) {
     if (!dialog.open) return;
     clearSecret();
     onSubmit = submitHandler;
     onFile = file;
+    onBundleFile = bundleFile;
     onAction = (cmd, el) => (cmd === 'back' && back ? back() : action?.(cmd, el));
     dialog.innerHTML = `<header>${back ? small('back', 'Назад', 'ArrowLeft') : icon(ico, 20)}
       <h2 id="wallet-title">${esc(title)}</h2>${small('close', 'Закрыть', 'X')}</header>
@@ -296,8 +302,11 @@ export function createWallet({ send, schedule, api, saveProfile }) {
     e.stopPropagation();
     if (e.target.type !== 'file') return;
     const file = e.target.files[0];
+    const bundle = e.target.dataset.bundle === '1';
+    e.target.dataset.bundle = '';
+    e.target.accept = '.html,.htm,.json';
     e.target.value = '';
-    if (file) run(() => onFile?.(file));
+    if (file) run(() => (bundle ? onBundleFile?.(file) : onFile?.(file)));
   });
   function conceal() {
     if ($('#wallet-secret', dialog)) close();
@@ -592,27 +601,215 @@ export function createWallet({ send, schedule, api, saveProfile }) {
       'Перенос данных',
       note(
         s.android
-          ? 'Выберите экспортированный файл. Android изолирует профили других приложений.'
-          : 'Выберите источник. Сначала Vela покажет количество записей.'
+          ? 'Полный пакет Vela переносится одним зашифрованным файлом. Android изолирует профили других приложений.'
+          : 'Полный пакет Vela переносится одним зашифрованным файлом. Профили Chrome, Edge, Яндекса и Firefox доступны для закладок и истории.'
       ) +
         `<div class="w-rows">
         ${s.android ? '' : menu('profiles', 'Из другого браузера', 'Закладки и история Chrome, Edge, Яндекса, Firefox и других', 'Globe')}
         ${menu('file', 'Из файла HTML или JSON', 'Закладки браузера или история Google Chrome', 'FileText')}
-        ${menu('csv', 'Пароли из CSV', 'Экспортированные логины и пароли', 'KeyRound')}
+        ${menu('bundleExport', 'Создать полный пакет Vela', 'Настройки, история, закладки, пароли и карты в одном файле', 'Archive')}
+        ${menu('bundleImport', 'Импортировать полный пакет', 'Восстановить всё на этом устройстве после подтверждения', 'FileArchive')}
+        ${menu('csv', 'Пароли из CSV', 'Совместимость со старыми экспортами браузеров', 'KeyRound')}
       </div>` +
-        note('Перенос выполняется на устройстве. Данные исходного браузера останутся на месте.') +
-        '<input type="file" accept=".html,.htm,.json" hidden>',
+        note('Полный пакет шифруется выбранным паролем. Пароли и карты внутри остаются в зашифрованном хранилище Vela.') +
+        '<input id="vela-import-file" type="file" accept=".html,.htm,.json" hidden>',
       {
         icon: 'Upload',
         action: (cmd) => {
           if (cmd === 'profiles') return profiles();
           if (cmd === 'csv') return access(() => csv(transfer), transfer);
-          if (cmd === 'file') $('input[type=file]', dialog).click();
+          if (cmd === 'file') {
+            const input = $('#vela-import-file', dialog);
+            input.dataset.bundle = '';
+            input.accept = '.html,.htm,.json';
+            return input.click();
+          }
+          if (cmd === 'bundleExport') return access(() => bundleExport(transfer), transfer);
+          if (cmd === 'bundleImport') {
+            const input = $('#vela-import-file', dialog);
+            input.dataset.bundle = '1';
+            input.accept = '.vela,.json,application/json';
+            return input.click();
+          }
         },
         file: async (file) => {
           const gen = epoch;
           const data = await readPageFile(file);
           if (epoch === gen) previewPages(data, transfer);
+        },
+        bundleFile: async (file) => {
+          const gen = epoch;
+          const outer = await readBundleFile(file);
+          if (epoch === gen) bundlePassword(outer, transfer);
+        },
+      }
+    );
+  }
+  function bytes64(bytes) {
+    let raw = '';
+    for (let i = 0; i < bytes.length; i += 8192)
+      raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(raw);
+  }
+  function from64(value) {
+    if (typeof value !== 'string' || value.length > bundleLimit * 2)
+      throw new Error('Пакет Vela повреждён.');
+    const raw = atob(value), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  }
+  async function bundleKey(password, salt, usage) {
+    if (typeof password !== 'string' || password.length < 10 || password.length > 512)
+      throw new Error('Пароль пакета должен содержать не меньше 10 символов.');
+    const base = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: bundleIterations, hash: 'SHA-256' },
+      base,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      usage
+    );
+  }
+  async function encryptBundle(payload, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await bundleKey(password, salt, ['encrypt']);
+    const bytes = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      new TextEncoder().encode(JSON.stringify(payload))
+    );
+    return {
+      schema: 1,
+      app: 'vela-browser',
+      kdf: 'PBKDF2-SHA-256',
+      iterations: bundleIterations,
+      salt: bytes64(salt),
+      iv: bytes64(iv),
+      data: bytes64(new Uint8Array(bytes)),
+    };
+  }
+  async function decryptBundle(outer, password) {
+    if (
+      !outer || outer.schema !== 1 || outer.app !== 'vela-browser' || outer.kdf !== 'PBKDF2-SHA-256' ||
+      outer.iterations !== bundleIterations
+    ) throw new Error('Это не пакет Vela текущего формата.');
+    const salt = from64(outer.salt), iv = from64(outer.iv), data = from64(outer.data);
+    if (salt.length !== 16 || iv.length !== 12 || data.length < 17) throw new Error('Пакет Vela повреждён.');
+    try {
+      const key = await bundleKey(password, salt, ['decrypt']);
+      const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+      const payload = JSON.parse(new TextDecoder().decode(bytes));
+      if (!payload || typeof payload !== 'object' || payload.schema !== 1 || typeof payload.vault !== 'string' || !payload.profile)
+        throw new Error();
+      return payload;
+    } catch {
+      throw new Error('Не удалось открыть пакет. Проверьте пароль пакета.');
+    }
+  }
+  async function readBundleFile(file) {
+    if (!file.size || file.size > bundleLimit)
+      throw new Error('Пакет Vela должен быть размером до 24 МБ.');
+    let outer;
+    try {
+      outer = JSON.parse(await file.text());
+    } catch {
+      throw new Error('Не удалось прочитать пакет Vela.');
+    }
+    return outer;
+  }
+  function downloadBundle(outer) {
+    const blob = new Blob([JSON.stringify(outer)], { type: 'application/vnd.vela.bundle+json' });
+    const url = URL.createObjectURL(blob), link = document.createElement('a');
+    link.href = url;
+    link.download = 'vela-transfer.vela';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function bundleExport(back) {
+    draw(
+      'Создать полный пакет',
+      banner('Один зашифрованный файл', 'В пакет попадут настройки Vela, закладки, история, поисковые запросы, пароли и карты.', 'Archive') +
+        note('Этот пароль нужен только для открытия файла на другом устройстве. Не отправляйте пакет в облако без необходимости.') +
+        field('bundlePassword', 'Пароль пакета', 'autofocus required minlength="10" maxlength="512" placeholder="Не меньше 10 символов"', 'password') +
+        actions(button('back', 'Назад'), submit('Создать файл')),
+      {
+        back,
+        submit: async (f) => {
+          const password = f.bundlePassword.value;
+          const vault = await rpc('exportVault');
+          let profile = {};
+          try { profile = JSON.parse(localStorage.getItem(profileKey) || '{}'); } catch {}
+          const outer = await encryptBundle({ schema: 1, profile, vault: vault.vault }, password);
+          downloadBundle(outer);
+          draw(
+            'Пакет создан',
+            banner('Готово', 'Перенесите файл vela-transfer.vela на другое устройство Vela.', 'CircleCheck') +
+              actions(button('close', 'Готово', '', 'w-primary')),
+            { icon: 'Archive' }
+          );
+        },
+      }
+    );
+  }
+  function bundlePassword(outer, back) {
+    draw(
+      'Открыть полный пакет',
+      banner('Пакет Vela', 'После проверки можно перенести настройки, историю, закладки, пароли и карты.', 'FileArchive') +
+        field('bundlePassword', 'Пароль пакета', 'autofocus required minlength="10" maxlength="512"', 'password') +
+        actions(button('back', 'Назад'), submit('Проверить')),
+      {
+        back,
+        submit: async (f) => {
+          const payload = await decryptBundle(outer, f.bundlePassword.value);
+          pendingBundle = payload;
+          const profile = payload.profile || {};
+          const bookmarks = Array.isArray(profile.bookmarks) ? profile.bookmarks.length : 0;
+          const history = Array.isArray(profile.history) ? profile.history.length : 0;
+          draw(
+            'Проверка полного пакета',
+            `<div class="w-rows">${stat('Закладок', bookmarks)}${stat('Истории', history)}${stat('Паролей и карт', 'Зашифрованы')}</div>` +
+              note('После подтверждения текущий профиль Vela на этом устройстве будет заменён данными из пакета. Пароль хранилища Vela потребуется отдельно.') +
+              actions(button('back', 'Назад'), button('applyBundle', 'Перенести всё', 'Upload', 'w-primary')),
+            { back: () => bundlePassword(outer, back), action: (cmd) => cmd === 'applyBundle' && bundleMaster(back) }
+          );
+        },
+      }
+    );
+  }
+  let pendingBundle = null;
+  function bundleMaster(outer, back) {
+    if (!pendingBundle) return bundlePassword(outer, back);
+    draw(
+      'Подтвердить перенос',
+      note('Введите мастер-пароль хранилища Vela, которым были защищены пароли и карты в пакете.') +
+        masterInput(false) + actions(button('back', 'Назад'), submit('Импортировать всё')),
+      {
+        back: () => bundlePassword(outer, back),
+        submit: async (f) => {
+          const payload = pendingBundle;
+          const serialized = JSON.stringify(payload.profile);
+          if (serialized.length > 8 * 1024 * 1024)
+            throw new Error('Профиль Vela слишком большой для переноса.');
+          const previous = localStorage.getItem(profileKey);
+          try {
+            localStorage.setItem(profileKey, serialized);
+            await rpc('importVault', { data: payload.vault, master: f.master.value });
+          } catch (error) {
+            try {
+              if (previous === null) localStorage.removeItem(profileKey);
+              else localStorage.setItem(profileKey, previous);
+            } catch {}
+            throw error;
+          }
+          pendingBundle = null;
+          location.reload();
         },
       }
     );
@@ -644,10 +841,19 @@ export function createWallet({ send, schedule, api, saveProfile }) {
                   (row.history
                     ? check('history', 'История посещений, до 2 000 страниц', row.bookmarks ? '' : 'checked')
                     : '') +
-                  note('Закладки попадут в общий список без папок. Пароли можно перенести отдельно из CSV.') +
-                  actions(button('back', 'Назад'), submit('Проверить')),
+                  note('Кнопка «Перенести всё» сразу добавит закладки и историю. Пароли из другого браузера переносятся через полный зашифрованный пакет Vela.') +
+                  actions(button('back', 'Назад'), submit('Проверить'), button('all', 'Перенести всё', 'Upload', 'w-primary')),
                 {
                   back: show,
+                  action: async (cmd) => {
+                    if (cmd !== 'all') return;
+                    const data = await rpc('profile', {
+                      index,
+                      bookmarks: !!row.bookmarks,
+                      history: !!row.history,
+                    });
+                    previewPages(data, choose);
+                  },
                   submit: async (f) => {
                     const bookmarks = !!f.bookmarks?.checked,
                       history = !!f.history?.checked;

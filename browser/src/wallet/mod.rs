@@ -210,6 +210,11 @@ pub enum Request {
     CsvPreview {},
     CsvImport {},
     CancelImport {},
+    ExportVault {},
+    ImportVault {
+        data: Sensitive,
+        master: Sensitive,
+    },
     #[cfg(not(target_os = "android"))]
     Profiles {},
     #[cfg(not(target_os = "android"))]
@@ -480,6 +485,21 @@ impl Worker {
                 self.upload = None;
                 self.preview = None;
                 Ok(Value::Null)
+            }
+            Request::ExportVault {} => {
+                self.active()?;
+                let bytes = sealed::Open::encrypted(&self.root)?;
+                Ok(json!({"schema":1,"vault":STANDARD.encode(bytes)}))
+            }
+            Request::ImportVault { data, master } => {
+                let bytes = STANDARD.decode(&data.0).map_err(|_| INVALID_IMPORT)?;
+                let opened = sealed::Open::import(&self.root, &bytes, &master.0)?;
+                self.open = Some(opened);
+                self.upload = None;
+                self.preview = None;
+                let _ = self.cache.replace(&[]);
+                let _ = std::fs::remove_file(self.root.join("wallet-device"));
+                Ok(self.status())
             }
             #[cfg(not(target_os = "android"))]
             Request::Profiles {} => {

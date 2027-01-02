@@ -126,10 +126,12 @@ impl Open {
         bytes[16..].copy_from_slice(self.key.as_slice());
         Zeroizing::new(STANDARD.encode(bytes.as_slice()))
     }
-    fn decrypt(root: &Path, credential: impl FnOnce(&Salt) -> Result<Key>) -> Result<Self> {
-        let path = root.join(NAME);
-        let bytes = read(&path)?;
-        let (salt, nonce) = salt_nonce(&bytes)?;
+    fn decrypt_bytes(
+        path: PathBuf,
+        bytes: &[u8],
+        credential: impl FnOnce(&Salt) -> Result<Key>,
+    ) -> Result<Self> {
+        let (salt, nonce) = salt_nonce(bytes)?;
         let key = credential(&salt)?;
         let mut plain = Zeroizing::new(bytes[48..].to_vec());
         XChaCha20Poly1305::new((&*key).into())
@@ -146,6 +148,38 @@ impl Open {
             key,
             records,
         })
+    }
+    fn decrypt(root: &Path, credential: impl FnOnce(&Salt) -> Result<Key>) -> Result<Self> {
+        let path = root.join(NAME);
+        let bytes = read(&path)?;
+        Self::decrypt_bytes(path, &bytes, credential)
+    }
+    pub fn encrypted(root: &Path) -> Result<Vec<u8>> {
+        let bytes = read(&root.join(NAME))?;
+        salt_nonce(&bytes)?;
+        Ok(bytes)
+    }
+    pub fn import(root: &Path, bytes: &[u8], phrase: &str) -> Result<Self> {
+        if bytes.len() > MAX {
+            return Err(FAILED);
+        }
+        let path = root.join(NAME);
+        let opened = Self::decrypt_bytes(path.clone(), bytes, |salt| derive(phrase, salt))?;
+        let lock = restricted(&path.with_extension("lock"), false)?;
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| BUSY)?;
+        let tmp = path.with_extension(format!("import-{}.tmp", u64::from_le_bytes(random()?)));
+        let mut file = restricted(&tmp, true)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+            return Err(WRITE);
+        }
+        Ok(opened)
     }
     pub fn write(&mut self, records: Vec<Record>) -> Result<()> {
         if records.len() > super::MAX_ITEMS || !records.iter().all(Record::valid) {
